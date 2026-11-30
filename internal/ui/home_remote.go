@@ -175,6 +175,15 @@ func (h *Home) setRemotePending(sessionID, verb string) {
 	// Read at draw time by renderRemoteSessionItem; no row rebuild needed.
 }
 
+// rebuildFlatItemsKeepingSelection rebuilds the rows after a change to the
+// remote caches and keeps the cursor on the row it was on. A plain rebuild
+// only clamps the cursor's index, so a remote row added or removed above it
+// would slide the cursor onto a neighbouring row. When the selected row
+// itself is gone the cursor stays at its position.
+func (h *Home) rebuildFlatItemsKeepingSelection() {
+	h.rebuildFlatItemsPreservingSelection(h.captureSelectedItemIdentity())
+}
+
 // patchRemoteSession applies fn to the cached copy of one remote session and
 // redraws, so the screen reflects a confirmed action now rather than at the
 // next poll; the next fetch reconciles from the remote's truth.
@@ -190,7 +199,7 @@ func (h *Home) patchRemoteSession(remoteName, sessionID string, fn func(*session
 	}
 	h.remoteSessionsMu.Unlock()
 	h.cachedStatusCounts.valid.Store(false)
-	h.rebuildFlatItems()
+	h.rebuildFlatItemsKeepingSelection()
 }
 
 // insertRemoteSession adds (or replaces by id) one session in the cache and
@@ -219,7 +228,7 @@ func (h *Home) insertRemoteSession(info session.RemoteSessionInfo) {
 	h.remoteSessions[info.RemoteName] = sessions
 	h.remoteSessionsMu.Unlock()
 	h.cachedStatusCounts.valid.Store(false)
-	h.rebuildFlatItems()
+	h.rebuildFlatItemsKeepingSelection()
 }
 
 // seedRemotePreview stores content as the preview for a remote session so
@@ -247,7 +256,7 @@ func (h *Home) dropRemoteSession(remoteName, sessionID string) {
 	h.remoteSessionsMu.Unlock()
 	h.noteRemoteSessionRemoved(remoteName, sessionID)
 	h.cachedStatusCounts.valid.Store(false)
-	h.rebuildFlatItems()
+	h.rebuildFlatItemsKeepingSelection()
 }
 
 // remoteActionKey identifies one in-flight remote action for timing.
@@ -300,7 +309,7 @@ func (h *Home) applyRemoteFetch(msg remoteSessionsFetchedMsg) (tea.Model, tea.Cm
 		h.remoteSessionsMu.Lock()
 		h.remoteFetchLanded(msg)
 		h.remoteSessionsMu.Unlock()
-		return h, nil
+		return h, h.remotePendingPushCmd(msg.pollName)
 	}
 	if msg.configErr != nil || h.remoteFetchIsStale(msg) {
 		// Config unreadable, or a fetch that started before one already
@@ -335,13 +344,39 @@ func (h *Home) applyRemoteFetch(msg remoteSessionsFetchedMsg) (tea.Model, tea.Cm
 		} else {
 			h.setError(fmt.Errorf("remote refresh skipped, config could not be read: %v", msg.configErr))
 		}
-		return h, nil
+		// A push that came while this dropped poll ran still needs its
+		// own poll.
+		return h, h.remotePendingPushCmd(msg.pollName)
 	}
 	h.remoteSessionsMu.Lock()
 	prevSessions := h.remoteSessions
+	for name := range msg.activeOnly {
+		// Only the active scope was asked for: the archived rows held for
+		// this remote stay as last seen (DESIGN decision 1).
+		if fetched, ok := msg.sessions[name]; ok && !msg.failed[name] {
+			msg.sessions[name] = keepHeldArchived(prevSessions[name], fetched)
+		}
+	}
 	// #1170: merge rather than wholesale-replace so a remote that errored
 	// this round keeps its last-good sessions instead of flickering out.
 	h.remoteSessions = mergeRemoteSessions(h.remoteSessions, msg.sessions, msg.failed)
+	h.storeRemoteSyncCountsLocked(msg.syncCounts)
+	for name := range msg.sessions {
+		if !msg.failed[name] {
+			// A full listing landed: no row is fresher than the rest, and
+			// the host needs no focus-first pass any more.
+			delete(h.remoteFocusFresh, name)
+			if !msg.pushed {
+				h.markRemoteFocusPrimedLocked(name)
+			}
+		}
+	}
+	var pushAgain tea.Cmd
+	if msg.pollName != "" && h.remotePushWanted[msg.pollName] {
+		// A bare push came while this poll ran: poll once more.
+		delete(h.remotePushWanted, msg.pollName)
+		pushAgain = h.remoteHostRoundCmd(msg.pollName)
+	}
 	if msg.gen != 0 {
 		if h.remoteFetchApplied == nil {
 			h.remoteFetchApplied = make(map[string]uint64)
@@ -381,9 +416,12 @@ func (h *Home) applyRemoteFetch(msg remoteSessionsFetchedMsg) (tea.Model, tea.Cm
 	// directly), but the pill froze on the previous fetch's totals.
 	// Invalidate so the next View() recomputes.
 	h.cachedStatusCounts.valid.Store(false)
-	h.rebuildFlatItems()
+	h.rebuildFlatItemsKeepingSelection()
 	// #2704: a focus request that arrived before its session did.
 	focusCmd := h.retryPendingRemoteFocus(time.Now())
+	if pushAgain != nil {
+		focusCmd = tea.Batch(focusCmd, pushAgain)
+	}
 	if !roundDone {
 		return h, focusCmd
 	}
@@ -819,6 +857,21 @@ func (h *Home) fetchOneRemote(gen uint64, name string, rc session.RemoteConfig, 
 		return msg
 	}
 	started := h.remoteClock()
+	runner := h.remoteRunner(name, rc)
+	// The first poll of a host in this process paints its hot rows first
+	// (DESIGN decision 4); the rest of the poll runs once they are on
+	// screen, still holding the host's slot.
+	if focus, ok := h.remoteFocusFirst(gen, name, rc, configured, runner); ok {
+		focus.then = func() tea.Msg { return h.pollRemoteHeld(name, rc, runner, started, msg) }
+		return focus
+	}
+	return h.pollRemoteHeld(name, rc, runner, started, msg)
+}
+
+// pollRemoteHeld is the rest of one host's poll once its slot is held: the
+// session listing, cost summary, group list, version and stats. It frees
+// the slot when it returns.
+func (h *Home) pollRemoteHeld(name string, rc session.RemoteConfig, runner remoteFetchRunner, started time.Time, msg remoteSessionsFetchedMsg) remoteSessionsFetchedMsg {
 	var pollErr error
 	defer func() { h.finishRemotePoll(name, rc, started, pollErr) }()
 
@@ -829,12 +882,6 @@ func (h *Home) fetchOneRemote(gen uint64, name string, rc session.RemoteConfig, 
 	ctx, cancel := context.WithTimeout(h.ctx, rc.GetCommandTimeout())
 	defer cancel()
 
-	var runner remoteFetchRunner
-	if h.newRemoteFetchRunner != nil {
-		runner = h.newRemoteFetchRunner(name, rc)
-	} else {
-		runner = session.NewSSHRunner(name, rc)
-	}
 	remoteStarted := time.Now()
 	remoteOutcome := "ok"
 	var listStats *session.ListStats
@@ -846,7 +893,9 @@ func (h *Home) fetchOneRemote(gen uint64, name string, rc session.RemoteConfig, 
 		health.RecordRemote(name, time.Since(remoteStarted), remoteOutcome, statusPassMS, tmuxCalls, statCount)
 		optiming.Since("remote.list", remoteStarted)
 	}()
-	sessions, listStats, err := runner.FetchSessions(ctx)
+	listing, err := h.listRemoteSessions(ctx, name, runner)
+	sessions := listing.sessions
+	listStats = listing.stats
 	pollErr = err
 	if err != nil {
 		remoteOutcome = "failed"
@@ -935,11 +984,17 @@ func (h *Home) fetchOneRemote(gen uint64, name string, rc session.RemoteConfig, 
 		groupPaths, groupErr = runner.FetchGroupPaths(groupCtx)
 	}()
 	side.Wait()
-	if costErr != nil || groupErr != nil {
+	if costErr != nil || groupErr != nil || listing.partial {
 		remoteOutcome = "partial"
 	}
 
 	msg.sessions[name] = sessions
+	if listing.activeOnly {
+		msg.activeOnly = map[string]bool{name: true}
+	}
+	if listing.counts != nil {
+		msg.syncCounts = map[string]session.RemoteSyncCounts{name: *listing.counts}
+	}
 	// #1101: a nil summary (older remote without `costs summary --json`)
 	// is left out so the renderer treats the remote as contributing zero.
 	if costErr == nil && summary != nil {

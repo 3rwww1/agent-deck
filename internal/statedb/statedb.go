@@ -644,6 +644,13 @@ func (s *StateDB) Migrate() error {
 	if err := migrateTriggerTables(tx); err != nil {
 		return err
 	}
+	if err := migrateStatusChanges(tx); err != nil {
+		return err
+	}
+	// Last observed substate per session (#3220): additive, SchemaVersion unchanged.
+	if err := migrateSessionSubstates(tx); err != nil {
+		return err
+	}
 
 	// Watcher delivery refusals: additive table, SchemaVersion unchanged.
 	if err := migrateWatcherDeliveryRefusals(tx); err != nil {
@@ -1655,6 +1662,15 @@ func (s *StateDB) writeHarnessSessionBinding(id, sessionID, harness string, dete
 			return err
 		}
 		defer func() { _ = tx.Rollback() }()
+		// A clear writes 0, not time.Time{}.Unix(): the -62135596800 sentinel
+		// is rejected by the save-path merge as a stale concurrent write.
+		detectedUnix := detectedAt.Unix()
+		if sessionID == "" {
+			detectedUnix = 0
+		} else if detectedAt.IsZero() {
+			detectedAt = time.Now()
+			detectedUnix = detectedAt.Unix()
+		}
 		if _, err := tx.Exec(
 			`UPDATE instances
 			   SET tool_data = json_set(
@@ -1663,7 +1679,7 @@ func (s *StateDB) writeHarnessSessionBinding(id, sessionID, harness string, dete
 			         ?, ?)
 			 WHERE id = ?`,
 			"$."+harness+"_session_id", sessionID,
-			"$."+harness+"_detected_at", detectedAt.Unix(),
+			"$."+harness+"_detected_at", detectedUnix,
 			id,
 		); err != nil {
 			return err
@@ -1672,6 +1688,11 @@ func (s *StateDB) writeHarnessSessionBinding(id, sessionID, harness string, dete
 			if err := upsertSessionLink(tx, id, harness, sessionID, "", true, detectedAt); err != nil {
 				return err
 			}
+		} else if _, err := tx.Exec(
+			`UPDATE session_links SET authoritative = 0 WHERE session_id = ? AND harness = ?`,
+			id, harness,
+		); err != nil {
+			return err
 		}
 		return tx.Commit()
 	})
@@ -1708,6 +1729,13 @@ func (s *StateDB) WriteHermesSessionBinding(id, sessionID string, detectedAt tim
 // WriteKimiSessionBinding records the native id from this instance's SessionStart hook.
 func (s *StateDB) WriteKimiSessionBinding(id, sessionID string, detectedAt time.Time) error {
 	return s.writeHarnessSessionBinding(id, sessionID, "kimi", detectedAt)
+}
+
+// WriteAntigravitySessionBinding records the Antigravity CLI conversation id
+// for an instance inside tool_data and session_links without overwriting
+// unrelated keys. Empty sessionID clears the stored binding.
+func (s *StateDB) WriteAntigravitySessionBinding(id, sessionID string, detectedAt time.Time) error {
+	return s.writeHarnessSessionBinding(id, sessionID, "antigravity", detectedAt)
 }
 
 // WriteGenericSessionBinding persists a custom-tool conversation id
@@ -2073,6 +2101,41 @@ func pidAlive(pid int) bool {
 		return false
 	}
 	return proc.Signal(syscall.Signal(0)) == nil
+}
+
+// PrimaryInfo identifies the instance that holds the primary role.
+type PrimaryInfo struct {
+	PID     int
+	Started time.Time
+}
+
+// PrimaryOwner returns the live primary instance other than this process:
+// fresh heartbeat (within timeout), is_primary set, pid alive. ok is false
+// when there is none. Read-only; ElectPrimary stays the only writer. The
+// "already running" exit uses it to name the dashboard it refuses to
+// duplicate, so the user can take it over instead of hunting a pid (#3253).
+func (s *StateDB) PrimaryOwner(timeout time.Duration) (PrimaryInfo, bool, error) {
+	cutoff := time.Now().Add(-timeout).Unix()
+	rows, err := s.db.Query(
+		"SELECT pid, started FROM instance_heartbeats WHERE is_primary = 1 AND heartbeat >= ? ORDER BY heartbeat DESC",
+		cutoff,
+	)
+	if err != nil {
+		return PrimaryInfo{}, false, fmt.Errorf("statedb: primary owner: %w", err)
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var pid int
+		var started int64
+		if err := rows.Scan(&pid, &started); err != nil {
+			return PrimaryInfo{}, false, fmt.Errorf("statedb: primary owner: %w", err)
+		}
+		if pid == s.pid || !pidAlive(pid) {
+			continue
+		}
+		return PrimaryInfo{PID: pid, Started: time.Unix(started, 0)}, true, nil
+	}
+	return PrimaryInfo{}, false, rows.Err()
 }
 
 // ResignPrimary clears the is_primary flag for this process.

@@ -55,6 +55,8 @@ type InstanceData struct {
 	// ConductorName mirrors Instance.ConductorName, the stable conductor key.
 	// Lives in the tool_data extras zone (conductor_identity.go).
 	ConductorName string `json:"conductor_name,omitempty"`
+	// ReportsTo mirrors Instance.ReportsTo (tool_data extras zone, issue #3165).
+	ReportsTo string `json:"reports_to,omitempty"`
 	// SubcommandPassthrough mirrors Instance.SubcommandPassthrough (#1821).
 	// Persisted via the tool_data extras zone (see
 	// WriteSubcommandPassthroughToToolData), not a dedicated SQL column, so
@@ -130,6 +132,13 @@ type InstanceData struct {
 	GeminiDetectedAt time.Time `json:"gemini_detected_at,omitempty"`
 	GeminiYoloMode   *bool     `json:"gemini_yolo_mode,omitempty"`
 	GeminiModel      string    `json:"gemini_model,omitempty"`
+
+	// Antigravity CLI conversation binding (persisted in tool_data extras zone)
+	AntigravitySessionID  string    `json:"antigravity_session_id,omitempty"`
+	AntigravityDetectedAt time.Time `json:"antigravity_detected_at,omitempty"`
+	// AntigravityForkParentID is the parent conversation a fork child excludes
+	// until it binds its own (persisted in tool_data extras zone).
+	AntigravityForkParentID string `json:"antigravity_fork_parent_id,omitempty"`
 
 	// OpenCode session (persisted for resume after app restart)
 	OpenCodeSessionID  string    `json:"opencode_session_id,omitempty"`
@@ -493,6 +502,7 @@ func (s *Storage) saveWithGroups(instances []*Instance, groupTree *GroupTree) ([
 	UpdateOpenCodeSessionsWithDedup(instances)
 	updates := make([]statedb.InstanceSnapshot, len(instances))
 	clearIntents := make([]bool, len(instances))
+	antigravityClearIntents := make([]bool, len(instances))
 	launchesWritten := make([]bool, len(instances))
 	openCodeClears := make([]bool, len(instances))
 	for i, inst := range instances {
@@ -507,6 +517,9 @@ func (s *Storage) saveWithGroups(instances []*Instance, groupTree *GroupTree) ([
 		updates[i].Desired = row
 		clearIntents[i] = inst.genericSessionIDCleared
 		openCodeClears[i] = inst.openCodeSessionIDCleared
+		inst.mu.RLock()
+		antigravityClearIntents[i] = inst.antigravitySessionCleared
+		inst.mu.RUnlock()
 		if snapshot := inst.storageSnapshot; snapshot != nil && snapshot.dbPath == s.dbPath {
 			updates[i].Original = snapshot.original
 			updates[i].Stored = snapshot.stored
@@ -535,6 +548,12 @@ func (s *Storage) saveWithGroups(instances []*Instance, groupTree *GroupTree) ([
 		if openCodeClears[i] {
 			inst.openCodeSessionIDCleared = false
 			original.ToolData = writeOpenCodeSessionClearToToolData(original.ToolData, false)
+		}
+		if antigravityClearIntents[i] {
+			inst.mu.Lock()
+			inst.antigravitySessionCleared = false
+			inst.mu.Unlock()
+			original.ToolData = stripAntigravityClearFromToolData(original.ToolData)
 		}
 		s.rememberInstanceSnapshot(inst, original, result.Instances[i])
 	}
@@ -1167,11 +1186,12 @@ func instanceToRow(inst *Instance) (*statedb.InstanceRow, error) {
 			Branch:       wt.Branch,
 		})
 	}
+	openCodeSessionID, openCodeDetectedAt, openCodeSessionDir := inst.openCodeBindingSnapshot()
 	toolData := statedb.MarshalToolData(
 		inst.ClaudeSessionID, inst.ClaudeDetectedAt,
 		inst.GeminiSessionID, inst.GeminiDetectedAt,
 		inst.GeminiYoloMode, inst.GeminiModel,
-		inst.OpenCodeSessionID, inst.OpenCodeDetectedAt,
+		openCodeSessionID, openCodeDetectedAt,
 		inst.CodexSessionID, inst.CodexDetectedAt,
 		inst.LatestPrompt, inst.Notes, inst.LoadedMCPNames,
 		inst.ToolOptionsJSON,
@@ -1210,6 +1230,8 @@ func instanceToRow(inst *Instance) (*statedb.InstanceRow, error) {
 	// Stable conductor identity (conductor_identity.go). Never cleared, so an
 	// empty value leaves the stored key to MergeToolDataExtras.
 	toolData = WriteConductorNameToToolData(toolData, inst.storedConductorName())
+	// Issue #3165: the launcher this session reports to.
+	toolData = WriteReportsToToToolData(toolData, inst.ReportsTo, inst.reportsToCleared)
 	// #2260: the per-session context-level override lives in the same extras
 	// zone so a restart from any process honours `session set ... context-level`.
 	toolData = WriteContextLevelToToolData(toolData, inst.ContextLevel)
@@ -1241,8 +1263,8 @@ func instanceToRow(inst *Instance) (*statedb.InstanceRow, error) {
 	// `status --stale` (and ShouldSkipRestart's freshness guard) see a real
 	// value from a fresh CLI process instead of always-zero.
 	toolData = WriteLastStartedAtToToolData(toolData, inst.LastStartedAt)
-	toolData = WriteOpenCodeSessionDirToToolData(toolData, inst.OpenCodeSessionID, inst.openCodeSessionDir())
-	if inst.OpenCodeSessionID == "" {
+	toolData = WriteOpenCodeSessionDirToToolData(toolData, openCodeSessionID, openCodeSessionDir)
+	if openCodeSessionID == "" {
 		toolData = writeOpenCodeSessionClearToToolData(toolData, inst.openCodeSessionIDCleared)
 	}
 	// Custom [tools.*] conversation id — reboot-safe resume when resume_flag set.
@@ -1266,6 +1288,18 @@ func instanceToRow(inst *Instance) (*statedb.InstanceRow, error) {
 	toolData = WriteDeepSeekTaskToToolData(toolData, inst.DeepSeekTask)
 	toolData = WriteHermesSessionIDToToolData(toolData, inst.HermesSessionID)
 	toolData = WriteKimiSessionIDToToolData(toolData, inst.KimiSessionID)
+	// Discovery writes the Antigravity binding under inst.mu; capture the
+	// three fields from one snapshot so a row never mixes two observations.
+	// No caller of instanceToRow holds inst.mu (a nested RLock could deadlock
+	// behind a waiting writer).
+	inst.mu.RLock()
+	antigravityID := inst.AntigravitySessionID
+	antigravityDetectedAt := inst.AntigravityDetectedAt
+	antigravityCleared := inst.antigravitySessionCleared
+	antigravityForkParent := inst.antigravityForkParentID
+	inst.mu.RUnlock()
+	toolData = WriteAntigravitySessionIDToToolData(toolData, antigravityID, antigravityDetectedAt, antigravityCleared)
+	toolData = WriteAntigravityForkParentToToolData(toolData, antigravityForkParent)
 	toolData = WriteCrossHarnessLineageToToolData(toolData, inst.SupersededBy, inst.Supersedes)
 
 	return &statedb.InstanceRow{
@@ -1438,6 +1472,7 @@ func (s *Storage) LoadLite() ([]*InstanceData, []*GroupData, error) {
 			LaunchedTool:              rowLaunchedTool(r),
 			IdentityInjectionDisabled: ReadIdentityInjectionDisabledFromToolData(r.ToolData),
 			ConductorName:             ReadConductorNameFromToolData(r.ToolData),
+			ReportsTo:                 ReadReportsToFromToolData(r.ToolData),
 			ContextLevel:              ReadContextLevelFromToolData(r.ToolData),
 			InstructionsFiles:         ReadInstructionsFilesFromToolData(r.ToolData),
 			QueuedMessage:             ReadQueuedMessageFromToolData(r.ToolData),
@@ -1459,6 +1494,9 @@ func (s *Storage) LoadLite() ([]*InstanceData, []*GroupData, error) {
 			HermesDetectedAt:          ReadHermesDetectedAtFromToolData(r.ToolData),
 			KimiSessionID:             ReadKimiSessionIDFromToolData(r.ToolData),
 			KimiDetectedAt:            ReadKimiDetectedAtFromToolData(r.ToolData),
+			AntigravitySessionID:      ReadAntigravitySessionIDFromToolData(r.ToolData),
+			AntigravityDetectedAt:     ReadAntigravityDetectedAtFromToolData(r.ToolData),
+			AntigravityForkParentID:   ReadAntigravityForkParentFromToolData(r.ToolData),
 			SupersededBy:              ReadCrossHarnessSupersededByFromToolData(r.ToolData),
 			Supersedes:                ReadCrossHarnessSupersedesFromToolData(r.ToolData),
 		}
@@ -1592,6 +1630,7 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
 			LaunchedTool:              rowLaunchedTool(r),
 			IdentityInjectionDisabled: ReadIdentityInjectionDisabledFromToolData(r.ToolData),
 			ConductorName:             ReadConductorNameFromToolData(r.ToolData),
+			ReportsTo:                 ReadReportsToFromToolData(r.ToolData),
 			ContextLevel:              ReadContextLevelFromToolData(r.ToolData),
 			InstructionsFiles:         ReadInstructionsFilesFromToolData(r.ToolData),
 			QueuedMessage:             ReadQueuedMessageFromToolData(r.ToolData),
@@ -1613,6 +1652,9 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
 			HermesDetectedAt:          ReadHermesDetectedAtFromToolData(r.ToolData),
 			KimiSessionID:             ReadKimiSessionIDFromToolData(r.ToolData),
 			KimiDetectedAt:            ReadKimiDetectedAtFromToolData(r.ToolData),
+			AntigravitySessionID:      ReadAntigravitySessionIDFromToolData(r.ToolData),
+			AntigravityDetectedAt:     ReadAntigravityDetectedAtFromToolData(r.ToolData),
+			AntigravityForkParentID:   ReadAntigravityForkParentFromToolData(r.ToolData),
 			SupersededBy:              ReadCrossHarnessSupersededByFromToolData(r.ToolData),
 			Supersedes:                ReadCrossHarnessSupersedesFromToolData(r.ToolData),
 		}
@@ -1889,6 +1931,7 @@ func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupDa
 		projectPath := ExpandPath(fixMalformedTildePath(instData.ProjectPath))
 
 		inst := &Instance{
+			storageProfile:               s.profile,
 			ID:                           instData.ID,
 			Title:                        termtext.Clean(instData.Title),
 			ProjectPath:                  projectPath,
@@ -1922,6 +1965,9 @@ func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupDa
 			GeminiDetectedAt:             instData.GeminiDetectedAt,
 			GeminiYoloMode:               instData.GeminiYoloMode,
 			GeminiModel:                  instData.GeminiModel,
+			AntigravitySessionID:         instData.AntigravitySessionID,
+			AntigravityDetectedAt:        instData.AntigravityDetectedAt,
+			antigravityForkParentID:      antigravityForkParentForLoad(instData.AntigravitySessionID, instData.AntigravityForkParentID),
 			OpenCodeSessionID:            instData.OpenCodeSessionID,
 			OpenCodeDetectedAt:           instData.OpenCodeDetectedAt,
 			OpenCodeSessionDir:           instData.OpenCodeSessionDir,
@@ -1951,6 +1997,7 @@ func (s *Storage) convertToInstances(data *StorageData) ([]*Instance, []*GroupDa
 			LaunchedTool:                 instData.LaunchedTool,
 			IdentityInjectionDisabled:    instData.IdentityInjectionDisabled,
 			ConductorName:                instData.ConductorName,
+			ReportsTo:                    instData.ReportsTo,
 			ContextLevel:                 instData.ContextLevel,
 			InstructionsFiles:            instData.InstructionsFiles,
 			QueuedMessage:                instData.QueuedMessage,

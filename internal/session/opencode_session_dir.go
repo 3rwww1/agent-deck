@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"os"
+	"time"
 
 	"al.essio.dev/pkg/shellescape"
 
@@ -26,6 +27,10 @@ func (i *Instance) queryBoundOpenCodeServiceSession(projectPath, currentID strin
 		logBoundOpenCodeLookupFailed(currentID, "no opencode binary")
 		return ""
 	}
+	i.mu.Lock()
+	i.openCodeDirLookupsStarted++
+	lookup := i.openCodeDirLookupsStarted
+	i.mu.Unlock()
 	output, err := runOpenCodeServiceCall(binary, projectPath, "session.get", currentID, "")
 	if err != nil {
 		logBoundOpenCodeLookupFailed(currentID, err.Error())
@@ -43,9 +48,10 @@ func (i *Instance) queryBoundOpenCodeServiceSession(projectPath, currentID strin
 	directory := got.Data.flatten().Directory
 
 	i.mu.Lock()
-	if i.OpenCodeSessionID == currentID {
+	if i.OpenCodeSessionID == currentID && lookup > i.openCodeSessionDirLookup {
 		i.OpenCodeSessionDir = directory
 		i.openCodeSessionDirID = currentID
+		i.openCodeSessionDirLookup = lookup
 	}
 	i.mu.Unlock()
 	sessionLog.Debug("opencode_bound_session_found",
@@ -54,20 +60,34 @@ func (i *Instance) queryBoundOpenCodeServiceSession(projectPath, currentID strin
 	return currentID
 }
 
-// openCodeSessionDir returns the recorded directory while it still belongs to
-// the bound session id, and "" after any rebind or clear.
-func (i *Instance) openCodeSessionDir() string {
+// openCodeSessionLocation returns the bound session id and its recorded
+// directory from one snapshot, with "" for a directory recorded for another id.
+// The caller must not hold i.mu.
+func (i *Instance) openCodeSessionLocation() (sessionID, dir string) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	return i.openCodeSessionLocationLocked()
+}
+
+func (i *Instance) openCodeSessionLocationLocked() (sessionID, dir string) {
 	if i.OpenCodeSessionID == "" || i.openCodeSessionDirID != i.OpenCodeSessionID {
-		return ""
+		return i.OpenCodeSessionID, ""
 	}
-	return i.OpenCodeSessionDir
+	return i.OpenCodeSessionID, i.OpenCodeSessionDir
+}
+
+// openCodeBindingSnapshot is openCodeSessionLocation plus the detection time.
+func (i *Instance) openCodeBindingSnapshot() (sessionID string, detectedAt time.Time, dir string) {
+	i.mu.RLock()
+	defer i.mu.RUnlock()
+	sessionID, dir = i.openCodeSessionLocationLocked()
+	return sessionID, i.OpenCodeDetectedAt, dir
 }
 
 // openCodeResumeDirArg returns the positional directory argument that starts
 // a resumed TUI where its session lives, or "" when that is ProjectPath or
 // the directory is gone (a removed worktree falls back to ProjectPath).
-func (i *Instance) openCodeResumeDirArg() string {
-	dir := i.openCodeSessionDir()
+func (i *Instance) openCodeResumeDirArg(dir string) string {
 	if dir == "" || normalizePath(dir) == normalizePath(i.ProjectPath) {
 		return ""
 	}

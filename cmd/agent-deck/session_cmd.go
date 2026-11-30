@@ -161,7 +161,7 @@ func printSessionHelp() {
 	fmt.Println("  unarchive <id|title>    Restore an archived session (does not restart it)")
 	fmt.Println("  restart [id] [--all] [--env KEY=VALUE]  Restart session (Claude: reload MCPs)")
 	fmt.Println("  revive [--all|--name]   Rebuild dead control pipes for errored sessions")
-	fmt.Println("  fork <id>               Fork Claude, OpenCode, Pi, Codex, or Oh My Pi session with context")
+	fmt.Println("  fork <id>               Fork Claude, OpenCode, Pi, Codex, Oh My Pi, or Antigravity session with context")
 	fmt.Println("  handoff <id>            Build a cross-tool handoff prompt from the session's conversation (read-only)")
 	fmt.Println("  switch-preview <id>     Preview switch capability, fidelity and refusals (read-only, no mutation)")
 	fmt.Println("  attach <id>             Attach to session interactively")
@@ -244,6 +244,7 @@ func printSessionHelp() {
 	fmt.Println("  favorite           Favourite flag: true or false (favorite in list/show --json)")
 	fmt.Println("  gemini-session-id  Gemini conversation ID (for resume)")
 	fmt.Println("  opencode-session-id OpenCode session ID (for resume; empty clears it)")
+	fmt.Println("  antigravity-session-id  Antigravity CLI conversation ID (empty starts fresh)")
 	fmt.Println("  tool-session-id    Custom [tools.*] conversation ID (resume_flag after reboot)")
 	fmt.Println()
 	fmt.Println("Set examples:")
@@ -290,7 +291,7 @@ func handleSessionFork(profile string, args []string) {
 	fs.Usage = func() {
 		fmt.Println("Usage: agent-deck session fork <id|title> [options]")
 		fmt.Println()
-		fmt.Println("Fork a Claude, OpenCode, Pi, Codex, or Oh My Pi session with conversation context.")
+		fmt.Println("Fork a Claude, OpenCode, Pi, Codex, Oh My Pi, or Antigravity session with conversation context.")
 		fmt.Println()
 		fmt.Println("Options:")
 		fs.PrintDefaults()
@@ -354,6 +355,10 @@ func handleSessionFork(profile string, args []string) {
 
 	// Verify this tool has a session-fork implementation.
 	isClaudeFork := session.IsClaudeCompatible(inst.Tool)
+	if *sandbox && inst.Tool == "antigravity" {
+		out.Error("cannot fork an Antigravity session into a Docker sandbox: the fork runs agy --conversation on the parent's host", ErrCodeInvalidOperation)
+		exitCLI(1)
+	}
 	if !session.SupportsNativeFork(inst.Tool) {
 		out.Error(
 			fmt.Sprintf("session '%s' is not a forkable session (tool: %s)", inst.Title, inst.Tool),
@@ -373,6 +378,12 @@ func handleSessionFork(profile string, args []string) {
 	// owning host rather than against a local pane.
 	if inst.Tool == "opencode" && inst.OpenCodeSessionID == "" && inst.Exists() {
 		inst.SyncOpenCodeLaunchID()
+	}
+	// Sync an Antigravity conversation ID from tmux env or local cache if
+	// background status polling has not persisted it yet. A workspace binding
+	// needs two sightings, so poll briefly instead of giving up after one scan.
+	if inst.Tool == "antigravity" && inst.AntigravitySessionID == "" && inst.Exists() {
+		inst.WaitForAntigravitySession(session.AntigravityConfirmWait)
 	}
 
 	// Verify it can be forked.
@@ -753,6 +764,30 @@ func loadSessionData(profile string) (*session.Storage, []*session.Instance, []*
 	return storage, instances, groupsData, nil
 }
 
+// openSessionInstances loads a profile's sessions for a caller that needs no
+// other part of the store. Call release, usually deferred, once done with the
+// instances: until then the store stays open, because a loaded instance can
+// still write evidence (hook lag, restart records) through the handle it was
+// loaded from. release is never nil. A store left open leaks its SQLite
+// descriptors for the life of the process (#3294).
+func openSessionInstances(profile string) (instances []*session.Instance, release func(), err error) {
+	storage, instances, _, err := loadSessionData(profile)
+	if err != nil {
+		return nil, func() {}, err
+	}
+	return instances, func() { _ = storage.Close() }, nil
+}
+
+// loadSessionInstances loads a profile's sessions and closes the store at
+// once. For lookups that only read the loaded rows (ids, titles, paths),
+// above all in loops and polls, where an unclosed store per pass adds up to
+// thousands of descriptors (#3294).
+func loadSessionInstances(profile string) ([]*session.Instance, error) {
+	instances, release, err := openSessionInstances(profile)
+	release()
+	return instances, err
+}
+
 // saveSessionData saves session data with groups, preserving stored group metadata (sort_order).
 func saveSessionData(storage *session.Storage, instances []*session.Instance, groups []*session.GroupData) error {
 	groupTree := session.NewGroupTreeWithGroups(instances, groups)
@@ -984,12 +1019,16 @@ func matchInstanceDataByTmuxName(instances []*session.InstanceData, tmuxSessionN
 	return nil
 }
 
-// childrenOf returns the direct sub-sessions of parentID, preserving the input
-// order. Pure helper so the filtering is unit-testable without a live registry.
+// childrenOf returns parentID's direct sub-sessions plus the sessions that
+// report to it (launched from inside a sub-session, issue #3165,
+// Instance.ReportsTo), preserving the input order. A nested worker shows
+// under both its tree parent and its launcher; its row's reports_to says
+// which one receives its records. Pure helper so the filtering is
+// unit-testable without a live registry.
 func childrenOf(parentID string, instances []*session.Instance) []*session.Instance {
 	var out []*session.Instance
 	for _, inst := range instances {
-		if inst != nil && inst.ParentSessionID == parentID {
+		if inst != nil && parentID != "" && (inst.ParentSessionID == parentID || inst.ReportTargetID() == parentID) {
 			out = append(out, inst)
 		}
 	}
@@ -1036,7 +1075,8 @@ func handleSessionChildren(profile string, args []string) {
 	quietMode := *quiet || *quietShort
 	out := NewCLIOutput(*jsonOutput, quietMode)
 
-	_, instances, _, err := loadSessionData(profile)
+	instances, releaseStore, err := openSessionInstances(profile)
+	defer releaseStore()
 	if err != nil {
 		out.Error(err.Error(), ErrCodeNotFound)
 		exitCLI(1)

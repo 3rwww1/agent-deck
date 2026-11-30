@@ -28,6 +28,7 @@ import (
 	"github.com/muesli/termenv"
 	"golang.org/x/term"
 
+	"github.com/asheshgoplani/agent-deck/internal/core"
 	"github.com/asheshgoplani/agent-deck/internal/costs"
 	"github.com/asheshgoplani/agent-deck/internal/crashreport"
 	"github.com/asheshgoplani/agent-deck/internal/events"
@@ -48,7 +49,18 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/web"
 )
 
-var Version = "1.16.40" // overridden at build time via -ldflags "-X main.Version=..."
+var Version = "1.16.42" // overridden at build time via -ldflags "-X main.Version=..."
+
+// BuildDate is the build day, set by release and make builds with
+// -ldflags "-X main.BuildDate=...". Empty falls back to the vcs.time the Go
+// toolchain stamps (see web.SetBuildInfo).
+var BuildDate = ""
+
+// initWebBuildInfo hands the release version and build date to the web
+// server, the way ui.SetVersion does for the TUI.
+func initWebBuildInfo() {
+	web.SetBuildInfo(Version, BuildDate)
+}
 
 // Table column widths for list command output
 const (
@@ -140,6 +152,18 @@ var undoableDeletesSignalFinalize atomic.Pointer[func()]
 
 func setUndoableDeletesSignalFinalize(fn func()) { undoableDeletesSignalFinalize.Store(&fn) }
 
+// voiceProducerSignalStop stops agent-deck web's voice producer when a
+// signal ends the process (its "off" frame must reach the bus first).
+var voiceProducerSignalStop atomic.Pointer[func()]
+
+func setVoiceProducerSignalStop(fn func()) { voiceProducerSignalStop.Store(&fn) }
+
+func stopVoiceProducerOnSignal() {
+	if fn := voiceProducerSignalStop.Load(); fn != nil {
+		(*fn)()
+	}
+}
+
 func finalizeUndoableDeletesOnSignal() {
 	if fn := undoableDeletesSignalFinalize.Load(); fn != nil {
 		(*fn)()
@@ -167,12 +191,26 @@ func writeVersionOutput(w io.Writer, currentVersion string) {
 //     `--skip-empty-body`, filtered on this host, with next_cursor
 var coreFeatures = []string{"recall_timeline_batch", "recall_timeline_kinds"}
 
-// writeVersionJSON prints {"version": "...", "features": [...]}.
+// writeVersionJSON prints {"version": "...", "features": [...], "latest":
+// "...", "update_available": bool}. latest comes only from the local
+// update-check cache (no network), so a client can mark this core outdated.
 func writeVersionJSON(w io.Writer, currentVersion string) {
+	writeVersionJSONWith(w, currentVersion, update.CachedUpdateInfo)
+}
+
+func writeVersionJSONWith(w io.Writer, currentVersion string, cached func(string) (*update.UpdateInfo, error)) {
+	var latest string
+	var available bool
+	if info, err := cached(currentVersion); err == nil && info != nil {
+		latest = strings.TrimPrefix(info.LatestVersion, "v")
+		available = info.Available && !update.IsDevBuild(currentVersion)
+	}
 	out, _ := json.MarshalIndent(struct {
-		Version  string   `json:"version"`
-		Features []string `json:"features"`
-	}{currentVersion, coreFeatures}, "", "  ")
+		Version         string   `json:"version"`
+		Features        []string `json:"features"`
+		Latest          string   `json:"latest,omitempty"`
+		UpdateAvailable bool     `json:"update_available"`
+	}{currentVersion, coreFeatures, latest, available}, "", "  ")
 	fmt.Fprintln(w, string(out))
 }
 
@@ -410,8 +448,27 @@ func printCredsRefreshRemoved() {
 	fmt.Printf("creds-refresh was removed in %s. Disable any old unit with: systemctl --user disable --now agent-deck-creds-refresh. For long-lived logins use: claude setup-token (see https://github.com/asheshgoplani/agent-deck/blob/main/docs/guide/tools.md#vendor-terms-and-logins).\n", credsRefreshRemovedIn)
 }
 
+func enableModifyOtherKeys(w io.Writer, settings session.TmuxSettings) {
+	if settings.ExtendedKeysOff() {
+		return
+	}
+	ui.EnableModifyOtherKeys(w)
+}
+
+func execSelfRestart(w io.Writer, settings session.TmuxSettings, exe string, handoff ui.RestartHandoff) error {
+	// Only extended-keys=off users need the reset (startup skipped enabling it
+	// for them); default users stay byte-identical to main.
+	if settings.ExtendedKeysOff() {
+		ui.DisableModifyOtherKeys(w)
+	}
+	return ui.ExecSelf(exe, handoff)
+}
+
 func main() {
 	processStart := time.Now() // tui.first_frame start (optiming); one clock read
+	// The hosted dashboard (#3253) drops the host server's $TMUX before
+	// anything reads it. A no-op everywhere else.
+	enterDashboardHostChild()
 	// Must run before the first config load (initUpdateSettings below).
 	configurePermissionWarnings(os.Args[1:])
 
@@ -426,6 +483,7 @@ func main() {
 	initUpdateSettings()
 	initTelemetrySettings()
 	telemetry.SetProcess(Version, telemetry.SurfaceCLI)
+	initWebBuildInfo()
 	// Off (a no-op) unless a crash DSN is configured; see managed_settings.go.
 	initCrashReporting()
 	defer crashreport.Recover()
@@ -659,6 +717,12 @@ func main() {
 			return
 		case "openclaw", "oc":
 			handleOpenClaw(profile, args[1:])
+			return
+		case "voice":
+			handleVoice(profile, args[1:])
+			return
+		case "needs-me":
+			handleNeedsMe(profile, args[1:])
 			return
 		case "remote":
 			handleRemote(profile, args[1:])
@@ -974,6 +1038,21 @@ func main() {
 		exitCLI(1)
 	}
 
+	// [instances] dashboard_in_tmux (#3253): attach to the profile's running
+	// hosted dashboard, or start one, and hand this terminal to tmux. Does
+	// not return when it does; past here a plain dashboard boots.
+	hostConds := hostConditions{
+		tmuxEnv:     os.Getenv("TMUX"),
+		webHeadless: webHeadless,
+		hostChild:   dashboardHosted,
+	}
+	if !webHeadless {
+		settings := session.GetInstanceSettings()
+		hostConds.enabled = settings.DashboardInTmux
+		hostConds.allowMultiple = settings.GetAllowMultiple()
+		hostDashboardOrContinue(profile, os.Args[1:], hostConds)
+	}
+
 	// Ask the terminal for its background colour now, before the TUI owns
 	// the terminal. Only the TUI renders adaptive colours; every other
 	// command skips the query (#3105, see internal/termbg).
@@ -1032,13 +1111,19 @@ func main() {
 	}
 	stopHealth := startRuntimeHealth(profile, healthRole)
 	defer stopHealth()
+	hostConds.beforeExec = stopHealth
 
-	// Create storage early to register instance via SQLite
+	// Create storage early to register instance via SQLite. A headless web
+	// server polls no session status, so it does not register: the
+	// notifier reads any fresh heartbeat as a live TUI, stops probing tmux
+	// and misses every child turn end while only the web server runs (#3268).
 	earlyStorage, err := session.NewStorageWithProfile(profile)
 	if err == nil {
 		if db := earlyStorage.GetDB(); db != nil {
 			statedb.SetGlobal(db)
-			_ = db.RegisterInstance(false)
+			if !webHeadless {
+				_ = db.RegisterInstance(false)
+			}
 		}
 	}
 
@@ -1052,9 +1137,9 @@ func main() {
 		if db := statedb.GetGlobal(); db != nil {
 			isFirst, electErr := db.ElectPrimary(30 * time.Second)
 			if electErr == nil && !isFirst {
-				fmt.Println("Error: agent-deck is already running for this profile")
-				fmt.Println("Set [instances] allow_multiple = true in config.toml to allow multiple instances")
-				exitCLI(1)
+				// Names the running dashboard and offers to take it over
+				// (#3253); returns only once this process is the primary.
+				handlePrimaryTaken(db, profile, os.Args[1:], hostConds)
 			}
 		}
 	}
@@ -1101,6 +1186,9 @@ func main() {
 			_ = db.UnregisterInstance()
 		}
 		signalTerminalCleanup()
+		// agent-deck web's voice producer publishes "off" (reason stopped)
+		// before the bus is drained, so no follower keeps "listening".
+		stopVoiceProducerOnSignal()
 		_ = events.CloseDefault()
 		exitCLI(0)
 	}()
@@ -1210,7 +1298,7 @@ func main() {
 
 	// Start TUI with the specified profile
 	ui.SetProcessStart(processStart)
-	homeModel := ui.NewHomeWithProfileAndMode(profile)
+	homeModel := ui.NewHomeWithProfileAndMode(profile, webHeadless)
 	setTelemetrySignalClose(homeModel.CloseTelemetry)
 	setWatcherEngineSignalStop(homeModel.StopWatcherEngine)
 	setUndoableDeletesSignalFinalize(func() { homeModel.FinalizeUndoableDeletes(3 * time.Second) })
@@ -1339,12 +1427,10 @@ func main() {
 
 		// #1397: in headless mode no bubbletea loop ever populates the Home's
 		// in-memory registry, so the WebMutator must hydrate it from storage on
-		// each mutation. Flag the model so WebMutator.ensureHydrated activates;
-		// otherwise delete/restart/close/group-mutate on pre-existing sessions
-		// fail ("session not found" / empty-sweep guard).
-		if webHeadless {
-			homeModel.SetHeadless(true)
-		}
+		// each mutation. NewHomeWithProfileAndMode flagged the model headless
+		// so WebMutator.ensureHydrated activates; otherwise
+		// delete/restart/close/group-mutate on pre-existing sessions fail
+		// ("session not found" / empty-sweep guard).
 
 		webMutator := ui.NewWebMutator(homeModel)
 		setUndoableDeletesSignalFinalize(func() {
@@ -1362,6 +1448,7 @@ func main() {
 		// The web UI is up once it listens: count it then, not when the
 		// long-running server exits. A failure before that counts as failed.
 		server.SetOnListening(func() { finishCLITelemetry(0) })
+		setVoiceProducerSignalStop(server.StopVoiceProducer)
 
 		if webHeadless {
 			// Headless: block on server.Start() and skip bubbletea. The
@@ -1433,7 +1520,9 @@ func main() {
 	// v1.3.10 cannot distinguish Shift+Enter from Enter on a fresh launch,
 	// and the "open in new iTerm window" binding shipped in #1077 falls
 	// through to the in-pane attach handler. Plain Enter is unaffected.
-	ui.EnableModifyOtherKeys(os.Stdout)
+	// An explicit extended-keys=off also keeps the outer terminal in legacy
+	// mode; otherwise its modified Unicode keys can be dropped by tmux 3.4.
+	enableModifyOtherKeys(os.Stdout, session.GetTmuxSettings())
 	defer ui.DisableModifyOtherKeys(os.Stdout)
 
 	// Check for atuin pty-proxy incompatibility (#1558).
@@ -1529,7 +1618,7 @@ func main() {
 	// still does there is no TUI to go back to, so say so and exit non-zero.
 	if exe, ok := homeModel.RestartTarget(); ok {
 		maintenanceCancel()
-		if err := ui.ExecSelf(exe, homeModel.RestartHandoff()); err != nil {
+		if err := execSelfRestart(os.Stdout, session.GetTmuxSettings(), exe, homeModel.RestartHandoff()); err != nil {
 			fmt.Fprintf(os.Stderr, "Could not restart in place (%v). Run `agent-deck` again.\n", err)
 			exitCLI(1)
 		}
@@ -1676,7 +1765,7 @@ var commandRegistry = map[string]bool{
 	"group": true, "try": true, "launch": true, "conductor": true,
 	"agents": true, "agent": true,
 	"telegram-doctor": true, "watcher": true, "openclaw": true, "oc": true,
-	"remote": true, "remote-agent": true, "provider": true, "system": true, "worktree": true, "wt": true, "costs": true, "open": true, "switch": true, "todo": true, "ask": true, "browser": true, "file": true, "events": true, "triggers": true, "orders": true, "trace": true, "daemon": true, "usage": true, "web": true, "config": true, "recall": true, "connect": true,
+	"remote": true, "remote-agent": true, "provider": true, "system": true, "worktree": true, "wt": true, "costs": true, "open": true, "switch": true, "todo": true, "ask": true, "browser": true, "file": true, "events": true, "triggers": true, "orders": true, "trace": true, "daemon": true, "usage": true, "web": true, "config": true, "recall": true, "connect": true, "voice": true, "needs-me": true,
 	"uninstall": true, "migrate-paths": true, "hook-handler": true,
 	"codex-notify": true, "hooks": true, "codex-hooks": true, "gemini-hooks": true,
 	"hermes-hooks": true, "kimi-hooks": true, "cursor-hooks": true, "tmux-hooks": true, "pi-hooks": true, "deepseek": true, "notify-daemon": true,
@@ -2116,6 +2205,7 @@ func handleAddCommand(profile string, args []string, inspectFlags func(*flag.Fla
 	noIdentity := fs.Bool("no-identity", false, "Do not inject the agent-deck session identity block into the harness (global default: [launch] inject_identity)")
 	quickCreate := fs.Bool("quick", false, "Create a quick session with a machine-generated handle; TUI shows Claude's live task description when available")
 	quickCreateShort := fs.Bool("Q", false, "Create a quick session (short)")
+	installCodexHooks := fs.Bool("install-codex-hooks", false, "Install a missing Codex notify hook in the shared Codex home; persists independently of this session")
 	jsonOutput := fs.Bool("json", false, "Output as JSON")
 	quiet := fs.Bool("quiet", false, "Minimal output")
 	quietShort := fs.Bool("q", false, "Minimal output (short)")
@@ -2190,7 +2280,7 @@ func handleAddCommand(profile string, args []string, inspectFlags func(*flag.Fla
 
 	// Resume session flag
 	resumeSession := fs.String("resume-session", "", "Claude session ID to resume (skips new session creation)")
-	modelID := fs.String("model", "", "Model ID/version to use for this session (claude, codex, gemini, opencode, kimi)")
+	modelID := fs.String("model", "", "Model ID/version to use for this session (claude, codex, gemini, opencode, kimi, antigravity)")
 	effort := fs.String("effort", "", "Reasoning effort for this session (claude: low, medium, high, xhigh, max; codex: minimal, low, medium, high, xhigh, max, ultra)")
 	yoloMode := fs.Bool("yolo", false, "Full auto-approve for Gemini, Codex or Hermes; Kimi: Ask When Needed (middle tier)")
 	geminiYoloMode := fs.Bool("gemini-yolo", false, "Enable YOLO mode (alias for --yolo)")
@@ -2781,6 +2871,10 @@ func handleAddCommand(profile string, args []string, inspectFlags func(*flag.Fla
 	if parentInstance != nil {
 		newInstance.SetParentWithPath(parentInstance.ID, parentInstance.ProjectPath)
 	}
+	// Issue #3165: see launch; `add` from a sub-session reports to it too.
+	if reportsTo := reportsToLauncher(launchedBy); reportsTo != nil {
+		newInstance.SetReportsTo(reportsTo.ID)
+	}
 
 	// Suppress transition notifications if requested
 	if *noTransitionNotify {
@@ -2968,6 +3062,12 @@ func handleAddCommand(profile string, args []string, inspectFlags func(*flag.Fla
 	// is per-session setup that no other registration can race with.
 	releaseRegistration()
 
+	if *installCodexHooks {
+		if err := installMissingCodexHooks(newInstance); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: Codex hooks: %v\n", err)
+		}
+	}
+
 	autoHints := map[string]string{}
 	if parentInstance != nil {
 		autoHints[hintKeyParent] = parentInstance.ID
@@ -3129,6 +3229,9 @@ func handleAddCommand(profile string, args []string, inspectFlags func(*flag.Fla
 		jsonData["parent_id"] = parentInstance.ID
 		jsonData["parent_title"] = parentInstance.Title
 	}
+	if newInstance.ReportsTo != "" {
+		jsonData["reports_to"] = newInstance.ReportsTo
+	}
 	if len(sessionHints) > 0 {
 		jsonData["hints"] = sessionHints
 	}
@@ -3194,6 +3297,10 @@ func handleList(profile string, args []string) {
 	// (#2331) so a slow `list --json` names its own status-pass duration
 	// instead of leaving the caller with one opaque round-trip number.
 	statsFlag := fs.Bool(strings.TrimLeft(session.ListStatsFlag, "-"), false, "")
+	// `list --json --sync` (remote pollers): see list_sync_cmd.go.
+	syncFlags := registerListSyncFlags(fs)
+	// `list --cached --json` (#3220): versioned status feed, no tmux.
+	cachedFlag := fs.Bool("cached", false, listCachedFlagUsage)
 
 	fs.Usage = func() {
 		fmt.Println("Usage: agent-deck list [options]")
@@ -3211,10 +3318,25 @@ func handleList(profile string, args []string) {
 		fmt.Println("  agent-deck -p work list            # List from 'work' profile")
 		fmt.Println("  agent-deck list --all              # List from all profiles")
 		fmt.Println("  agent-deck list --json --no-archived  # Live listing without archived sessions")
+		fmt.Println("  agent-deck list --cached --json    # Stored status + last substate, no tmux (status feed v1)")
 	}
 
 	if err := parseCLIFlags(fs, normalizeArgs(fs, args)); err != nil {
 		exitCLI(1)
+	}
+	if ok, err := listCachedOptions(fs, *cachedFlag, *jsonOutput, *allProfiles, *syncFlags.sync, *statsFlag); err != nil {
+		fmt.Printf("Error: %v\n", err)
+		exitCLI(1)
+	} else if ok {
+		handleListCached(profile, *includeSuperseded, *noArchived)
+		return
+	}
+	if opts, ok, err := syncFlags.options(fs, *jsonOutput, *allProfiles, *noArchived, *statsFlag); err != nil {
+		fmt.Printf("Error: %v\n", err)
+		exitCLI(1)
+	} else if ok {
+		handleListSync(profile, *includeSuperseded, opts)
+		return
 	}
 
 	if *allProfiles {
@@ -3264,7 +3386,7 @@ func handleList(profile string, args []string) {
 		skipsBefore := tmux.CaptureBatchSkips()
 		refresh, cached := session.CLIStatusCandidates(instances)
 		session.RefreshInstancesForCLIStatus(refresh)
-		output, err := buildListJSONRows(storage.Profile(), instances, all, cached)
+		output, err := buildListJSONRows(storage.Profile(), instances, all, cached, core.ReadStatusStamps(storage))
 		statusElapsed := time.Since(statusStarted)
 		tmuxCalls := tmux.SubprocessStarts() - tmuxBefore
 		// #2331: this status pass is the one thing both the poll (`list
@@ -3343,16 +3465,24 @@ func buildListJSON(profileName string, instances []*session.Instance, cachedStat
 	if len(cachedStatus) != 0 {
 		cached = cachedStatus[0]
 	}
-	return buildListJSONRows(profileName, instances, instances, cached)
+	return buildListJSONRows(profileName, instances, instances, cached, nil)
+}
+
+// buildListJSONStamped is buildListJSON with the profile's status-change
+// stamps, so a listing pushed by the remote agent carries waiting_since
+// like a fetched one.
+func buildListJSONStamped(profileName string, instances []*session.Instance, cached map[*session.Instance]bool, stamps map[string]statedb.StatusStamp) ([]byte, error) {
+	return buildListJSONRows(profileName, instances, instances, cached, stamps)
 }
 
 // buildListJSONRows is buildListJSON for a subset of the profile's rows
 // (`list --no-archived`): instances are the rows listed, all the full set
 // their parent paths are recovered from.
-func buildListJSONRows(profileName string, instances, all []*session.Instance, cached map[*session.Instance]bool) ([]byte, error) {
+func buildListJSONRows(profileName string, instances, all []*session.Instance, cached map[*session.Instance]bool, stamps map[string]statedb.StatusStamp) ([]byte, error) {
 	type sessionJSON struct {
 		ID                string `json:"id"`
 		ParentSessionID   string `json:"parent_session_id,omitempty"`
+		ReportsTo         string `json:"reports_to,omitempty"`
 		ParentProjectPath string `json:"parent_project_path,omitempty"`
 		Title             string `json:"title"`
 		Path              string `json:"path"`
@@ -3392,6 +3522,13 @@ func buildListJSONRows(profileName string, instances, all []*session.Instance, c
 		// apply the local recency filter (session.TimeFilterMode) to this
 		// session, the same way it applies to a local one.
 		LastActivityAt string `json:"last_activity_at,omitempty"`
+		// WaitingSince is when a waiting session's status changed to
+		// waiting, from state.db's status_changes stamp (statedb
+		// ReadStatusChanges); its last activity when it has waited since
+		// before that table existed (core.ListedWaitingSince, the same
+		// value core.SessionRow carries). Absent when the session is not
+		// waiting or the start is unknown (needs-me, docs/voice.md).
+		WaitingSince string `json:"waiting_since,omitempty"`
 		// Viewers are the people attached to the tmux session (the remote
 		// deck's "who else is viewing" indicator reads it from here). A
 		// pointer so "nobody" ([]) and "unknown" (absent: tmux could not be
@@ -3432,6 +3569,7 @@ func buildListJSONRows(profileName string, instances, all []*session.Instance, c
 		sj := sessionJSON{
 			ID:                inst.ID,
 			ParentSessionID:   inst.ParentSessionID,
+			ReportsTo:         inst.ReportsTo,
 			ParentProjectPath: parentProjectPath,
 			Title:             inst.Title,
 			Path:              inst.ProjectPath,
@@ -3465,6 +3603,7 @@ func buildListJSONRows(profileName string, instances, all []*session.Instance, c
 			IntendedSwitch:    inst.ActiveIntendedSwitchJSON(time.Now()),
 			ConductorName:     inst.ListedConductorName(),
 		}
+		sj.WaitingSince = core.ListedWaitingSince(sj.Status, inst.ID, stamps, inst.DisplayLastActivityTime())
 		if cached[inst] {
 			sj.StatusSource = "cached"
 		} else if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil && tmuxSess.CaptureSkipped() {
@@ -3717,10 +3856,11 @@ func handleRemove(profile string, args []string) {
 	// before this short-lived CLI exits — otherwise SIGHUP-immune claude
 	// processes survive as orphans (issue #59, v1.7.68).
 	saveStoppedBeforeRemoval(storage, inst)
-	if err := inst.KillAndWait(); err != nil {
+	stopErr := inst.KillAndWait()
+	if stopErr != nil {
 		// Only warn if the session actually existed (ignore "not found" errors)
 		if inst.Exists() && !*jsonOutput {
-			fmt.Printf("Warning: failed to kill tmux session: %v\n", err)
+			fmt.Printf("Warning: failed to kill tmux session: %v\n", stopErr)
 			fmt.Println("Session removed from Agent Deck but may still be running in tmux")
 		}
 	}
@@ -3738,13 +3878,11 @@ func handleRemove(profile string, args []string) {
 	// this removal was never allowed to touch.
 	_ = inst.RetireServiceUnit(serviceUnitOwnership)
 
-	// Clean up worktree directory if this is a worktree session, unless
-	// another session in this or another local profile still uses it (#1449,
-	// as the TUI delete does). remove has no --force, so an unreadable other
-	// profile keeps the worktree too.
+	// Preserve a worktree when its session may still be running or another
+	// profile may still use it (#1449).
 	worktreeKept := false
 	if inst.IsWorktree() {
-		worktreeKept, _ = keepSharedWorktree(inst, instances, newWorktreeRemovalGuard(profile), false, *jsonOutput)
+		worktreeKept, _ = keepWorktreeAfterStop(inst, instances, newWorktreeRemovalGuard(profile), stopErr, false, *jsonOutput)
 	}
 	if inst.IsWorktree() && !worktreeKept {
 		if backend, err := detectAndCreateBackend(inst.WorktreeRepoRoot); err == nil {
@@ -5014,6 +5152,8 @@ func printHelp() {
 	fmt.Println("  recall           Search every Claude conversation on this machine (docs/recall.md)")
 	fmt.Println("  web              Start TUI with web UI server running alongside")
 	fmt.Println("  connect          Connect an assistant bot (Hermes, Claude, ChatGPT, Telegram...) with a scoped token")
+	fmt.Println("  needs-me         Sessions waiting for you, all profiles + remotes [--json] (docs/voice.md)")
+	fmt.Println("  voice            Voice desk: voice do \"<sentence>\" [--json], voice state [--json] (docs/voice-desk.md)")
 	fmt.Println("  remote           Manage remote agent-deck instances")
 	fmt.Println("  provider         List and test sandbox providers (remote add --provider)")
 	fmt.Println("  conductor        Manage conductor meta-agent orchestration")

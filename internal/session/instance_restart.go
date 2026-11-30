@@ -123,6 +123,28 @@ func (i *Instance) clearSessionBindingForFreshStart() {
 		i.CopilotStartedAt = 0
 	}
 
+	if i.Tool == "antigravity" {
+		// Drop the binding, its timestamp and the launch-recorded tmux env so
+		// a fresh restart opens a new conversation instead of resuming the old.
+		i.mu.Lock()
+		hadBinding := i.AntigravitySessionID != ""
+		i.AntigravitySessionID = ""
+		i.AntigravityDetectedAt = time.Time{}
+		i.antigravityForkParentID = ""
+		i.antigravityPendingID = ""
+		i.antigravityPendingAt = time.Time{}
+		i.antigravityBindingPending = false
+		i.antigravitySessionCleared = true
+		tmuxSess := i.tmuxSession
+		i.mu.Unlock()
+		if tmuxSess != nil {
+			_ = tmuxSess.UnsetEnvironment("ANTIGRAVITY_SESSION_ID")
+		}
+		if hadBinding {
+			i.persistAntigravitySessionBinding("", time.Time{})
+		}
+	}
+
 	if i.Tool == "hermes" {
 		// Drop the recorded resume ID so the next launch starts a new session;
 		// its first hook event records the new id.
@@ -274,7 +296,7 @@ func (i *Instance) prepareRestartMCPConfig() {
 // Returns a zero value (which always skips the stop) when the instance has
 // no tmux session.
 func (i *Instance) ServiceUnitOwnership() tmux.ServiceUnitOwnership {
-	if i.tmuxSession == nil {
+	if i.tmuxSession == nil || i.checkRecoveredTmuxOwnership() != nil {
 		return tmux.ServiceUnitOwnership{}
 	}
 	return i.tmuxSession.ServiceUnitOwnership()
@@ -311,6 +333,10 @@ func (i *Instance) KillAndWait() error {
 }
 
 func (i *Instance) killInternal(sync bool) error {
+	if err := i.checkRecoveredTmuxOwnership(); err != nil {
+		return err
+	}
+
 	// #1580/#1775: supersede any in-flight fast-death watcher BEFORE the tmux
 	// kill (not after). watchForFastDeath only writes a SpawnFailureRecord /
 	// lifecycle event on an iteration whose gen check passes; bumping here
@@ -482,10 +508,18 @@ func (i *Instance) RestartWithEnv(env map[string]string) error {
 // restartRecorded restarts and records session.end(restart) from surface sf
 // on success.
 func (i *Instance) restartRecorded(env map[string]string, sf telemetry.Surface) error {
+	// An old recovered copy must not respawn, recreate or restamp another
+	// profile's live tmux session (#3270).
+	if err := i.checkRecoveredTmuxOwnership(); err != nil {
+		return fmt.Errorf("refusing to restart %q: %w", i.Title, err)
+	}
 	// The old process's exit and the resumed one's boot are not turns: leave
 	// a token first, so the parent gets no false completion (#2792,
 	// restart_resume.go).
-	noteRestartToken(i, time.Now())
+	// The pane pid before the restart and when it began, for the process
+	// swap recorded on success (#3264).
+	swapFrom, swapAt := instancePanePID(i), time.Now()
+	noteRestartToken(i, swapAt)
 	queued := i.leftQueue()
 	fresh, hadFresh := readFreshStartToken(i.ID)
 	err := i.restart(env)
@@ -498,6 +532,7 @@ func (i *Instance) restartRecorded(env map[string]string, sf telemetry.Surface) 
 		clearRestartToken(i.ID)
 	} else {
 		markRestartSpawned(i, time.Now())
+		recordRestartSwap(i, swapFrom, swapAt)
 		// A resuming restart leaves no fresh-start token (#2954,
 		// fresh_start.go): its boot is the restart's to judge. Nor does what
 		// the resume builder noted. (RestartFresh, a new conversation, gets
@@ -1080,7 +1115,8 @@ func (i *Instance) restart(env map[string]string) (err error) {
 		case i.Tool == "gemini":
 			command = i.buildGeminiCommand(i.Command)
 		case i.Tool == "antigravity":
-			command = i.buildEnvSourceCommand() + i.antigravityCommand()
+			command = i.buildEnvSourceCommand() + i.buildAntigravityResumeCommand()
+			i.AntigravityStartedAt = time.Now().UnixMilli()
 		case i.Tool == "opencode":
 			command = i.buildOpenCodeCommand(i.Command)
 			// Record start time for async session ID detection
@@ -1238,6 +1274,11 @@ var restartFreshBindingCleared = func(*Instance) {}
 // This recreates the tmux session and clears the stored tool session binding first,
 // so the next start gets a brand-new tool session ID.
 func (i *Instance) RestartFresh() error {
+	// RestartFresh kills the old tmux session outright; same guard as
+	// restartRecorded (#3270).
+	if err := i.checkRecoveredTmuxOwnership(); err != nil {
+		return fmt.Errorf("refusing to restart %q: %w", i.Title, err)
+	}
 	i.prepareRestartMCPConfig()
 	i.spawnGen.Add(1)
 
@@ -1312,7 +1353,7 @@ func (i *Instance) SetGeminiModel(model string) error {
 // explicit model override through Agent Deck's generic session creation path.
 func SupportsLaunchModel(tool string) bool {
 	tool = CanonicalToolName(tool)
-	return IsClaudeCompatible(tool) || tool == "gemini" || tool == "opencode" || tool == "omp" || tool == "kimi" || IsCodexCompatible(tool)
+	return IsClaudeCompatible(tool) || tool == "gemini" || tool == "opencode" || tool == "omp" || tool == "kimi" || tool == "antigravity" || IsCodexCompatible(tool)
 }
 
 // ApplyLaunchModel stores a per-session model override in the tool-specific
@@ -1335,6 +1376,8 @@ func (i *Instance) ApplyLaunchModel(model string) error {
 	case i.Tool == "gemini":
 		i.GeminiModel = model
 		return nil
+	case i.Tool == "antigravity":
+		return i.applyAntigravityModel(model)
 	case i.Tool == "opencode":
 		opts := i.GetOpenCodeOptions()
 		if opts == nil {
@@ -1391,6 +1434,8 @@ func (i *Instance) ClearLaunchModel() error {
 	case i.Tool == "gemini":
 		i.GeminiModel = ""
 		return nil
+	case i.Tool == "antigravity":
+		return i.clearAntigravityModel()
 	case i.Tool == "opencode":
 		opts := i.GetOpenCodeOptions()
 		if opts == nil {
@@ -1556,6 +1601,11 @@ func (i *Instance) CanRestartFresh() bool {
 	// Hermes and Kimi fresh-restart discard the resume binding and start a new session.
 	if i.Tool == "hermes" || i.Tool == "kimi" {
 		return true
+	}
+	// Antigravity fresh-restart is only meaningful when a binding exists to
+	// discard; otherwise every restart already starts a new conversation.
+	if i.Tool == "antigravity" {
+		return i.effectiveAntigravitySessionID() != ""
 	}
 	// DeepSeek fresh-restart is only meaningful when there is a resume binding
 	// to discard. With [deepseek].resume_flag unset (the default) every restart

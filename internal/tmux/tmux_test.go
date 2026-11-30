@@ -3398,9 +3398,10 @@ func TestStartCommandSpec_WrapsNonBashCommands(t *testing.T) {
 }
 
 func TestResolvedAgentDeckTheme_COLORFGBG(t *testing.T) {
-	// Use temp HOME with no config so we fall through to auto-detection.
+	// theme = "system" is the explicit opt-in to auto-detection.
 	tempDir := t.TempDir()
 	t.Setenv("HOME", tempDir)
+	writeThemeConfig(t, tempDir, "system")
 
 	tests := []struct {
 		name      string
@@ -3422,6 +3423,57 @@ func TestResolvedAgentDeckTheme_COLORFGBG(t *testing.T) {
 			assert.Equal(t, tt.want, got, "COLORFGBG=%q", tt.colorfgbg)
 		})
 	}
+}
+
+func writeThemeConfig(t *testing.T, home, body string) {
+	t.Helper()
+	dir := filepath.Join(home, ".agent-deck")
+	require.NoError(t, os.MkdirAll(dir, 0700))
+	content := ""
+	if body != "" {
+		content = "theme = \"" + body + "\"\n"
+	}
+	require.NoError(t, os.WriteFile(filepath.Join(dir, "config.toml"), []byte(content), 0600))
+}
+
+// A fresh install has no theme key. The host's appearance (macOS light mode,
+// or a light COLORFGBG) must never become a forced window background, since the
+// attaching terminal (e.g. over ssh) may be dark.
+func TestCurrentTmuxThemeStyle_UnsetThemeSetsNoWindowBackground(t *testing.T) {
+	for _, tc := range []struct{ name, cfg, fgbg string }{
+		{"no config file", "-", ""},
+		{"empty config", "", ""},
+		{"empty config, light COLORFGBG", "", "0;15"},
+		{"no config file, light COLORFGBG", "-", "0;15"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			t.Setenv("HOME", home)
+			t.Setenv("COLORFGBG", tc.fgbg)
+			if tc.cfg != "-" {
+				writeThemeConfig(t, home, tc.cfg)
+			}
+			st := currentTmuxThemeStyle()
+			assert.Empty(t, st.windowStyle)
+			assert.Empty(t, st.windowActiveStyle)
+		})
+	}
+}
+
+func TestCurrentTmuxThemeStyle_ExplicitThemesUnchanged(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("HOME", home)
+	t.Setenv("COLORFGBG", "")
+
+	writeThemeConfig(t, home, "light")
+	st := currentTmuxThemeStyle()
+	assert.Equal(t, "bg=#f9f9f9", st.windowStyle)
+	assert.Equal(t, "bg=#f9f9f9", st.windowActiveStyle)
+
+	writeThemeConfig(t, home, "dark")
+	st = currentTmuxThemeStyle()
+	assert.Equal(t, "default", st.windowStyle)
+	assert.Equal(t, "default", st.windowActiveStyle)
 }
 
 func TestResolvedAgentDeckTheme_ExplicitConfigOverridesCOLORFGBG(t *testing.T) {
@@ -3559,4 +3611,29 @@ func TestGatedTmuxKeyOptionArgs(t *testing.T) {
 	if len(all) != 0 {
 		t.Errorf("expected no forced args when all keys overridden, got: %s", joined(all))
 	}
+}
+
+// The duplicate sweep must not kill a session stamped with another profile
+// even when it shares the tool-session or instance id (#3270). A duplicate in
+// the keeper's own profile (or an unstamped legacy one) still dies.
+func TestKillSessionsWithEnvValue_KeepsOtherProfiles(t *testing.T) {
+	keep := createTestSessionStrict(t, "prof-keep")
+	foreign := createTestSessionStrict(t, "prof-foreign")
+	same := createTestSessionStrict(t, "prof-same")
+	legacy := createTestSessionStrict(t, "prof-legacy")
+
+	id := "test-prof-" + generateShortID()
+	for name, profile := range map[string]string{keep: "personal", foreign: "work", same: "personal", legacy: ""} {
+		require.NoError(t, exec.Command("tmux", "set-environment", "-t", name, "CLAUDE_SESSION_ID", id).Run())
+		if profile != "" {
+			require.NoError(t, exec.Command("tmux", "set-environment", "-t", name, "AGENTDECK_PROFILE", profile).Run())
+		}
+	}
+
+	KillSessionsWithEnvValue("CLAUDE_SESSION_ID", id, keep)
+
+	assert.NoError(t, exec.Command("tmux", "has-session", "-t", foreign).Run(), "another profile's session must survive")
+	assert.NoError(t, exec.Command("tmux", "has-session", "-t", keep).Run(), "kept session must survive")
+	assert.Error(t, exec.Command("tmux", "has-session", "-t", same).Run(), "same-profile duplicate should be killed")
+	assert.Error(t, exec.Command("tmux", "has-session", "-t", legacy).Run(), "unstamped duplicate should be killed")
 }

@@ -10,7 +10,7 @@ Agent Deck works with any terminal-based AI tool:
 |------|-------------------|
 | **Claude Code** | Full (status, MCP, fork, resume) |
 | **Gemini CLI** | Full (status, MCP, resume) |
-| **Antigravity CLI** (`agy`) | Launch, terminal status detection, organization |
+| **Antigravity CLI** (`agy`) | Launch, terminal status detection, organization, resume, fork |
 | **OpenCode** | Status detection, MCP, organization, fork |
 | **OpenCode 2** (`opencode2`) | Status detection, MCP, model/agent selection, launch, resume, fork |
 | **Codex** | Status detection, MCP, organization, conductor, fork |
@@ -27,10 +27,16 @@ Agent Deck works with any terminal-based AI tool:
 
 Install [Antigravity CLI](https://antigravity.google/docs/getting-started/), then
 choose `antigravity` in the session picker or run `agent-deck launch -c antigravity .`.
-Complete Google's sign-in and workspace trust prompts in the session. To reopen a
-conversation, use Antigravity's `/resume` picker or launch explicitly with
-`agent-deck launch -c 'agy --conversation <id>' .`. Agent Deck does not
-automatically bind Antigravity conversation IDs or manage its hooks or MCP servers.
+Complete Google's sign-in and workspace trust prompts in the session. Agent Deck
+binds the session's Antigravity conversation ID from `--conversation` or
+`~/.gemini/antigravity-cli/cache/` so restarts resume it and forks (`f` / `F` /
+`agent-deck session fork`) open the parent conversation and send `/fork` through
+the ready composer. The fork waits for the child conversation before sending an
+initial message, and SSH or sandboxed Antigravity sessions cannot fork because
+the child would run on the wrong host. A custom wrapper that carries `{command}`
+resumes the bound conversation; an opaque wrapper (no `{command}`) cannot
+receive the resume flag. Hooks and MCP management for Antigravity remain out of
+scope.
 
 If you previously used `[tools.antigravity]` as a custom tool, the built-in
 preset keeps its `command` and detection patterns. To keep custom fields such
@@ -57,6 +63,11 @@ agent-deck codex-hooks status
 ```
 
 If you set `CODEX_HOME`, use the same environment here and when launching Codex. Without the hook, turn-level running/waiting status cannot converge reliably.
+
+Pass `--install-codex-hooks` to `agent-deck add` or `agent-deck launch` to
+install the hook when creating a local Codex session. Agent Deck preserves
+existing `notify` settings. For an alternate home selected with `--account`,
+use the printed `CODEX_HOME` commands to check or uninstall the hook.
 
 pi status detection works the same way, through a small agent-deck extension in pi's global extension directory:
 
@@ -102,6 +113,17 @@ claude setup-token
 [claude]
 env_file = "~/.config/agent-deck/claude-token.env"
 ```
+
+### Keep Claude session history forever (opt-in)
+
+Claude Code deletes transcripts older than `cleanupPeriodDays` (default 30) from its config dir. To make agent-deck raise that for you, set
+
+```toml
+[claude]
+keep_history = true
+```
+
+Default is `false`: agent-deck never touches `settings.json` for this. When on, before launching or restarting a local Claude session, and on `hooks install`, agent-deck sets `cleanupPeriodDays` to `36500` in that session's Claude config dir only if the key is missing or lower. A larger value is never lowered, other keys are kept, the write is atomic, and an unchanged file is not rewritten. A `settings.json` that is not valid JSON is left alone with a warning. Transcripts are never touched. Remote (SSH) and sandboxed sessions are not changed.
 
 ## Cost Tracking Dashboard
 

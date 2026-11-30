@@ -82,6 +82,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	// races the conductor for the bot lock (Telegram 409, dropped messages).
 	inheritTelegramEnv := fs.Bool("inherit-telegram-env", false, "Keep TELEGRAM_* env vars in the child (#1133); off by default to prevent duplicate plugin pollers")
 	noIdentity := fs.Bool("no-identity", false, "Do not inject the agent-deck session identity block into the harness (global default: [launch] inject_identity)")
+	installCodexHooks := fs.Bool("install-codex-hooks", false, "Install a missing Codex notify hook in the shared Codex home; persists independently of this session")
 	jsonOutput := fs.Bool("json", false, "Output as JSON")
 	quiet := fs.Bool("quiet", false, "Minimal output")
 	quietShort := fs.Bool("q", false, "Minimal output (short)")
@@ -140,7 +141,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 
 	// Resume session flag
 	resumeSession := fs.String("resume-session", "", "Claude session ID to resume")
-	modelID := fs.String("model", "", "Model ID/version to use for this session (claude, codex, gemini, opencode, kimi)")
+	modelID := fs.String("model", "", "Model ID/version to use for this session (claude, codex, gemini, opencode, kimi, antigravity)")
 	effort := fs.String("effort", "", "Reasoning effort for this session (claude: low, medium, high, xhigh, max; codex: minimal, low, medium, high, xhigh, max, ultra)")
 	account := fs.String("account", "", "Named account slot (uses its per-tool config_dir; overrides AGENTDECK_ACCOUNT)")
 	// Parity with `add` and the New Session dialog: sandbox, permission
@@ -605,6 +606,11 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	if parentInstance != nil {
 		newInstance.SetParentWithPath(parentInstance.ID, parentInstance.ProjectPath)
 	}
+	// Issue #3165: launched from inside a sub-session, the new session
+	// reports to that launcher whether or not it is nested under the root.
+	if reportsTo := reportsToLauncher(launchedBy); reportsTo != nil {
+		newInstance.SetReportsTo(reportsTo.ID)
+	}
 
 	if *noTransitionNotify {
 		newInstance.NoTransitionNotify = true
@@ -812,6 +818,12 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	// attach below must not hold the lock for other registrations.
 	releaseLaunchRegistration()
 
+	if *installCodexHooks {
+		if err := installMissingCodexHooks(newInstance); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: Codex hooks: %v\n", err)
+		}
+	}
+
 	autoHints := map[string]string{hintKeyPurpose: firstLineClipped(initialMessage, derivedPurposeLimit)}
 	if parentInstance != nil {
 		autoHints[hintKeyParent] = parentInstance.ID
@@ -826,7 +838,7 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	// stay the message's own first line).
 	initialMessage, kickoffTagged := tagLaunchKickoff(initialMessage, launchKickoffTagInputs{
 		senderID:  sendSenderID(),
-		parent:    parentInstance,
+		parent:    launchReportTarget(parentInstance, launchedBy),
 		childTool: newInstance.Tool,
 		enabled:   !*noTag && sendTagsEnabled(),
 
@@ -1065,6 +1077,9 @@ func handleLaunchCommand(profile string, args []string, inspectFlags func(*flag.
 	}
 	if parentInstance != nil {
 		jsonData["parent_id"] = parentInstance.ID
+	}
+	if newInstance.ReportsTo != "" {
+		jsonData["reports_to"] = newInstance.ReportsTo
 	}
 	if len(sessionHints) > 0 {
 		jsonData["hints"] = sessionHints

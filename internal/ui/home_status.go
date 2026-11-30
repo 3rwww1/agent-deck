@@ -691,6 +691,8 @@ func (h *Home) statusWorkerLoop(base time.Duration, sweep func(), process func(s
 			case <-h.statusTrigger:
 			default:
 			}
+			// After the drain: a hook pass the drain swallowed still runs.
+			h.runPendingHookPass()
 
 		case req := <-h.statusTrigger:
 			// Explicit trigger from TUI (for immediate updates)
@@ -702,6 +704,7 @@ func (h *Home) statusWorkerLoop(base time.Duration, sweep func(), process func(s
 					}
 				}()
 				process(req)
+				h.runPendingHookPass()
 			}()
 		}
 	}
@@ -843,12 +846,13 @@ func (h *Home) sweepPriorityRows(instances []*session.Instance) (map[int]sweepRo
 // Instance.UpdateStatus. The gate is session.HookStatusTool, the single
 // registry: #2222 was a hand-written allowlist here that missed pi, so a pi
 // instance's hookStatus was set once at cold load and never refreshed.
-func (h *Home) feedHookStatuses(instances []*session.Instance) {
+// pass answers it from the sweep's single config read (nil: read per call).
+func (h *Home) feedHookStatuses(instances []*session.Instance, pass *session.StatusUpdatePass) {
 	if h.hookWatcher == nil {
 		return
 	}
 	for _, inst := range instances {
-		if !session.HookStatusTool(inst.Tool) {
+		if !pass.HookStatusTool(inst.Tool) {
 			continue
 		}
 		if hs := h.hookWatcher.GetHookStatus(inst.ID); hs != nil {
@@ -1127,12 +1131,31 @@ func (h *Home) persistPolledStatuses(db *statedb.StateDB, instances []*session.I
 		}
 		h.lastPersistedStatus[inst.ID] = status
 	}
+	h.recordPolledSubstates(db, instances)
 	if adoptedCommitted {
 		h.cachedStatusCounts.valid.Store(false)
 		h.publishWebSessionStates(instances)
 		h.refreshSessionRenderSnapshot(instances)
 	}
 	return currentIDs
+}
+
+// recordPolledSubstates persists the cached substate of every session this
+// process polls (#3220), so `list --cached --json` reads the last substate
+// without capturing a pane. CachedSubstate is the classification this pass
+// already made; nothing here captures or touches the filesystem.
+func (h *Home) recordPolledSubstates(db *statedb.StateDB, instances []*session.Instance) {
+	now := time.Now()
+	obs := make([]statedb.SubstateObservation, 0, len(instances))
+	for _, inst := range instances {
+		if inst == nil || !h.isPolledByMe(inst.ID) {
+			continue
+		}
+		if o, ok := session.ObserveSubstate(inst, now); ok {
+			obs = append(obs, o)
+		}
+	}
+	_ = h.substates.Record(db, obs)
 }
 
 // writeStatusIfCurrent persists status only while the shared row still holds
@@ -1182,6 +1205,10 @@ func (h *Home) processStatusUpdate(req statusUpdateRequest) {
 	// keeps a screenful fresh within a few passes while bounding the worst case
 	// (large group expanded => visible ≈ fleet) to a constant per pass.
 	const visibleStatusBatchSize = 4
+	if req.hookPass {
+		h.processHookPass()
+		return
+	}
 	if hotUntil := h.navigationHotUntil.Load(); hotUntil > 0 && time.Now().UnixNano() < hotUntil {
 		return
 	}

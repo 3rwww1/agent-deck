@@ -19,12 +19,13 @@ import (
 // handleSessionAttach attaches to a session interactively
 func handleSessionAttach(profile string, args []string) {
 	fs := flag.NewFlagSet("session attach", flag.ContinueOnError)
+	shellMode := fs.String("shell", "", "open a shell before attaching: tmux or window")
 
 	detachByte := ui.ResolvedDetachByte(session.GetHotkeyOverrides())
 	detachLabel := ui.DetachByteLabel(detachByte)
 
 	fs.Usage = func() {
-		fmt.Println("Usage: agent-deck session attach <id|title>")
+		fmt.Println("Usage: agent-deck session attach [--shell tmux|window] <id|title>")
 		fmt.Println()
 		fmt.Println("Attach to a session interactively.")
 		fmt.Printf("Press %s to detach.\n", detachLabel)
@@ -37,7 +38,8 @@ func handleSessionAttach(profile string, args []string) {
 	identifier := fs.Arg(0)
 
 	// Load sessions
-	_, instances, _, err := loadSessionData(profile)
+	instances, releaseStore, err := openSessionInstances(profile)
+	defer releaseStore()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
 		exitCLI(1)
@@ -56,7 +58,11 @@ func handleSessionAttach(profile string, args []string) {
 
 	// Check if session exists
 	if !inst.Exists() {
-		fmt.Fprintf(os.Stderr, "Error: session '%s' is not running\n", inst.Title)
+		if inst.Status == session.StatusQueued {
+			fmt.Fprintf(os.Stderr, "Error: session '%s' is queued until group '%s' has a free slot\n", inst.Title, inst.GroupPath)
+		} else {
+			fmt.Fprintf(os.Stderr, "Error: session '%s' is not running\n", inst.Title)
+		}
 		exitCLI(1)
 	}
 
@@ -65,6 +71,13 @@ func handleSessionAttach(profile string, args []string) {
 	if tmuxSession == nil {
 		fmt.Fprintf(os.Stderr, "Error: no tmux session for '%s'\n", inst.Title)
 		exitCLI(1)
+	}
+
+	if *shellMode != "" {
+		if err := inst.OpenShellHere(*shellMode); err != nil {
+			fmt.Fprintf(os.Stderr, "Error: open shell here: %v\n", err)
+			exitCLI(1)
+		}
 	}
 
 	// Create context for attach
@@ -407,7 +420,8 @@ func handleSessionViewers(profile string, args []string) {
 	}
 	out := NewCLIOutput(*jsonOutput, false)
 
-	_, instances, _, err := loadSessionData(profile)
+	instances, releaseStore, err := openSessionInstances(profile)
+	defer releaseStore()
 	if err != nil {
 		out.Error(err.Error(), ErrCodeNotFound)
 		exitCLI(1)

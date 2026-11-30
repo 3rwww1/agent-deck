@@ -22,6 +22,7 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/logging"
 	"github.com/asheshgoplani/agent-deck/internal/provider"
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/termtext"
 	"github.com/asheshgoplani/agent-deck/internal/update"
 )
 
@@ -221,7 +222,8 @@ func printRemoteSubcommandUsage(command string) {
 	case "drain":
 		printRemoteDrainUsage(os.Stdout)
 	case "attach":
-		fmt.Println("Usage: agent-deck remote attach <remote-name> <session-title-or-id>")
+		fmt.Println("Usage: agent-deck remote attach [--shell tmux|window] <remote-name> <session-title-or-id>")
+		fmt.Println("\nUse --shell to open a tmux split or window in the remote session's worktree (or project directory) before attaching.")
 		fmt.Println("\nCtrl+V with an image on this machine's clipboard sends it to the session's Claude, Gemini, or OpenCode composer; off with [remote] paste_images = false.")
 	case "rename":
 		fmt.Println("Usage: agent-deck remote rename <remote-name> <session-title-or-id> <new-title>")
@@ -266,7 +268,8 @@ func printRemoteUsage() {
 	fmt.Println("  A forwarded follow runs until its stdin closes, then exits 0. Stdin from /dev/null (</dev/null,")
 	fmt.Println("  a background job of a non-interactive shell) ends it within seconds with no output: hold a pipe open.")
 	fmt.Println("  worktree list/info/cleanup, mcp list/attach, skill list/attached/attach/detach, group list/reorder,")
-	fmt.Println("  limits [--json] (read-only: the remote's own accounts and 5h/7d windows)")
+	fmt.Println("  limits [--json] (read-only: the remote's own accounts and 5h/7d windows),")
+	fmt.Println("  voice state [--json] (read-only: the remote's voice state snapshot)")
 	fmt.Println()
 	fmt.Println("Commands:")
 	fmt.Println("  add <name> <user@host>    Add a remote agent-deck instance")
@@ -877,12 +880,12 @@ func handleRemoteSessions(args []string) {
 		sessions, _, err := runner.FetchSessions(ctx)
 		if !addRemoteSessionFetch(&output, name, rc.Host, sessions, err) {
 			if !jsonOutput {
-				fmt.Printf("  [%s] Error: %v\n", name, err)
+				fmt.Printf("  [%s] Error: %s\n", name, termtext.CleanLines(err.Error()))
 			} else if !envelope {
 				// #3107: the bare array has no room for errors. Keep stdout a
 				// valid array and say it on stderr, so `[]` is never read as
 				// "reachable, no sessions".
-				fmt.Fprintf(os.Stderr, "[%s] Error: %v\n", name, err)
+				fmt.Fprintf(os.Stderr, "[%s] Error: %s\n", name, termtext.CleanLines(err.Error()))
 			}
 			continue
 		}
@@ -940,13 +943,19 @@ func writeRemoteSessionsText(w io.Writer, sessions []session.RemoteSessionInfo) 
 }
 
 func handleRemoteAttach(args []string) {
-	if len(args) < 2 {
-		fmt.Println("Usage: agent-deck remote attach <remote-name> <session-title-or-id>")
+	fs := flag.NewFlagSet("remote attach", flag.ContinueOnError)
+	shellMode := fs.String("shell", "", "open a shell on the remote before attaching: tmux or window")
+	fs.Usage = func() { printRemoteSubcommandUsage("attach") }
+	if err := parseCLIFlags(fs, normalizeArgs(fs, args)); err != nil {
+		exitCLI(1)
+	}
+	if fs.NArg() != 2 {
+		fs.Usage()
 		exitCLI(1)
 	}
 
-	remoteName := args[0]
-	sessionRef := args[1]
+	remoteName := fs.Arg(0)
+	sessionRef := fs.Arg(1)
 
 	rc, exists, err := resolveRemoteConfig(remoteName)
 	if err != nil {
@@ -964,7 +973,7 @@ func handleRemoteAttach(args []string) {
 	ctx := context.Background()
 	match := resolveRemoteSessionRef(ctx, runner, remoteName, sessionRef)
 
-	if err := runner.Attach(match.ID); err != nil {
+	if err := runner.AttachWithShell(match.ID, *shellMode); err != nil {
 		fmt.Printf("Error: failed to attach: %v\n", err)
 		exitCLI(1)
 	}

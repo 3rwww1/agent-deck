@@ -422,15 +422,38 @@ func TestSSHRunnerCreateSessionWithOptions_QueuedStartIsNotAttachable(t *testing
 			case len(args) > 0 && args[0] == "add":
 				return []byte(`{"id":"queued-abc","title":"queued-title"}`), nil
 			case len(args) >= 2 && args[0] == "session" && args[1] == "start":
-				return []byte(`{"success":true,"id":"queued-abc","title":"queued-title","status":"queued"}`), nil
+				return []byte(`{"success":true,"id":"queued-abc","title":"queued-title","status":"queued","group":"misc"}`), nil
 			}
 			return nil, errors.New("unexpected runner call")
 		},
 	}
 
 	_, err := runner.CreateSessionWithOptions(context.Background(), RemoteAddOptions{Tool: "claude"})
-	if err == nil || !strings.Contains(err.Error(), "queued") {
-		t.Fatalf("CreateSessionWithOptions error = %v, want queued error", err)
+	var queued *RemoteSessionQueuedError
+	if !errors.As(err, &queued) || queued.Group != "misc" {
+		t.Fatalf("CreateSessionWithOptions error = %#v, want queued error for misc", err)
+	}
+}
+
+// The launch path (a startup query) gets queued straight from `launch --json`
+// and must keep the id, title and group for the queued row (#3274).
+func TestSSHRunnerCreateSessionWithOptions_QueuedLaunchKeepsGroup(t *testing.T) {
+	runner := &SSHRunner{
+		runFn: func(ctx context.Context, args ...string) ([]byte, error) {
+			if reflect.DeepEqual(args, []string{"add", "--capabilities", "--json"}) {
+				return json.Marshal(creationTestCatalog())
+			}
+			if len(args) > 0 && args[0] == "launch" {
+				return []byte(`{"success":true,"id":"queued-abc","title":"queued-title","status":"queued","group":"misc","max_concurrent":1}`), nil
+			}
+			return nil, errors.New("unexpected runner call")
+		},
+	}
+
+	_, err := runner.CreateSessionWithOptions(context.Background(), RemoteAddOptions{Tool: "claude", StartQuery: "hi"})
+	var queued *RemoteSessionQueuedError
+	if !errors.As(err, &queued) || queued.ID != "queued-abc" || queued.Title != "queued-title" || queued.Group != "misc" {
+		t.Fatalf("CreateSessionWithOptions error = %#v, want queued error for queued-abc in misc", err)
 	}
 }
 
@@ -984,5 +1007,22 @@ func TestSSHRunnerRemoveSession_UsesSessionRemove(t *testing.T) {
 	want := []string{"session", "remove", "abc-123"}
 	if !reflect.DeepEqual(calls[0], want) {
 		t.Fatalf("argv = %v, want %v (a bare 'remove' kills the session instead of dropping its row)", calls[0], want)
+	}
+}
+
+// TestBuildRemoteCommandMarksRecallReads: the relay marks a forwarded recall
+// timeline/follow so the box applies its own [recall] enabled; other commands
+// carry no mark.
+func TestBuildRemoteCommandMarksRecallReads(t *testing.T) {
+	r := &SSHRunner{AgentDeckPath: "agent-deck"}
+	for _, args := range [][]string{{"recall", "timeline", "--json", "x"}, {"recall", "follow", "x"}} {
+		if got := r.buildRemoteCommand(args...); !strings.HasPrefix(got, "env "+RemoteServedEnv+"=1 ") {
+			t.Fatalf("%v: want the relay mark, got %q", args, got)
+		}
+	}
+	for _, args := range [][]string{{"recall", "search", "x"}, {"list", "--json"}} {
+		if got := r.buildRemoteCommand(args...); strings.Contains(got, RemoteServedEnv) {
+			t.Fatalf("%v: unexpected relay mark in %q", args, got)
+		}
 	}
 }

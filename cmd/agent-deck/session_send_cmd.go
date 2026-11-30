@@ -32,8 +32,15 @@ import (
 // reload each poll is deliberate: a fresh OS process has no StatusFileWatcher,
 // so the only way to observe the target's newest hook edge is to re-read it
 // from disk.
+//
+// The store each poll opens is closed when the lookup returns, on every path:
+// a queued send polls this for as long as its target stays busy, and an
+// unclosed store per poll left a worker holding thousands of state.db
+// descriptors (#3294). It stays open until then because the status pipeline
+// can write hook-lag evidence back through the instance's store.
 func fetchHookDrivenStatus(profile, sessionRef string) (string, error) {
-	_, instances, _, err := loadSessionData(profile)
+	instances, releaseStore, err := openSessionInstances(profile)
+	defer releaseStore()
 	if err != nil {
 		return "", err
 	}
@@ -93,7 +100,7 @@ func handleSessionSend(profile string, args []string) {
 	messageFile := fs.String("message-file", "", "Read the message from a file ('-' for stdin) instead of a positional argument; avoids shell quoting of long prompts")
 	deferIfBusy := fs.Bool("defer-if-busy", false, "Hold delivery until the target is idle (turn-finished, hook-driven) instead of interrupting a mid-generation turn (incompatible with --no-wait)")
 	deferTimeout := fs.Duration("defer-timeout", 30*time.Minute, "Max time --defer-if-busy holds a busy target before dropping the message with a non-zero exit")
-	timeout := fs.Duration("timeout", sessionSendDefaultTimeout, "Max time to wait for the agent to become ready, and separately (with --wait/--stream) one shared budget for the message's turn to start, finish, and its reply to be read")
+	timeout := fs.Duration("timeout", sessionSendDefaultTimeout, "Max time to wait for the agent to become ready; with --wait/--stream, one budget for the whole call: readiness, the message's turn starting and finishing, and its reply being read")
 	streamIdle := fs.Duration("stream-idle", 10*time.Second, "Max idle time before --stream aborts with error")
 	streamCharBudget := fs.Int("stream-char-budget", 4000, "Char budget for text flush in --stream mode")
 	streamToolBudget := fs.Int("stream-tool-budget", 3, "Tool-event budget for text flush in --stream mode")
@@ -162,6 +169,7 @@ func handleSessionSend(profile string, args []string) {
 	if err := parseCLIFlags(fs, normalizeArgs(fs, args)); err != nil {
 		exitCLI(1)
 	}
+	budget := newSendWaitBudget(*timeout, *wait || *stream, time.Now)
 	remaining := fs.Args()
 
 	out := NewCLIOutput(*jsonOutput, *quiet)
@@ -444,6 +452,9 @@ func handleSessionSend(profile string, args []string) {
 				}
 			}
 			readyBudget := *timeout
+			if waitReady != nil {
+				readyBudget = budget.readyTimeout()
+			}
 			if readyBudget <= 0 {
 				readyBudget = send.DefaultAgentReadyTimeout
 			}
@@ -470,7 +481,7 @@ func handleSessionSend(profile string, args []string) {
 
 	if needsReady {
 		if !readyWaited {
-			if err := waitAgentReady(*timeout); err != nil {
+			if err := waitAgentReady(budget.readyTimeout()); err != nil {
 				failReady(err)
 			}
 		}
@@ -827,7 +838,7 @@ func handleSessionSend(profile string, args []string) {
 	// One --timeout budget for everything after delivery: establishing turn
 	// identity, observing completion, and reading the reply. Each phase gets
 	// what is left, never a fresh copy (PR #2043 round 2).
-	waitDeadline := time.Now().Add(*timeout)
+	waitDeadline := budget.completionDeadline()
 
 	if skippedOutcome != "" {
 		// Refuse attribution before waiting for any transcript path or turn.
@@ -985,7 +996,9 @@ func handleSessionSend(profile string, args []string) {
 		if responseErr != nil {
 			// Fallback: reload session from DB in case tmux env was also stale
 			// (e.g., /clear created a new session that TUI or hooks detected)
-			if _, freshInstances, _, loadErr := loadSessionData(profile); loadErr == nil {
+			freshInstances, releaseFresh, loadErr := openSessionInstances(profile)
+			defer releaseFresh()
+			if loadErr == nil {
 				if freshInst, _, _ := ResolveSession(sessionRef, freshInstances); freshInst != nil {
 					if structuredCodexWait {
 						response, responseErr = waitForCodexTurnOutput(freshInst, acceptedTurn.TurnGeneration, waitDeadline)
@@ -1153,7 +1166,7 @@ func awaitTranscriptPath(inst *session.Instance, sessionRef, profile string, pee
 		if !time.Now().Before(deadline) {
 			return "", fmt.Errorf("session transcript not found before the --timeout deadline (session id=%q)", resolved.ClaudeSessionID)
 		}
-		if _, freshInstances, _, loadErr := loadSessionData(profile); loadErr == nil {
+		if freshInstances, loadErr := loadSessionInstances(profile); loadErr == nil {
 			peers = freshInstances
 			if fi, _, _ := ResolveSession(sessionRef, freshInstances); fi != nil {
 				resolved = fi
@@ -2028,7 +2041,7 @@ func streamSessionSend(inst *session.Instance, sessionRef, profile string, turnI
 	// (issue #1349 defense-in-depth #2): streaming the wrong transcript is one
 	// of the corruption symptoms the rebind bug caused.
 	var peers []*session.Instance
-	if _, initial, _, loadErr := loadSessionData(profile); loadErr == nil {
+	if initial, loadErr := loadSessionInstances(profile); loadErr == nil {
 		peers = initial
 	}
 	deadline := time.Now().Add(opts.timeout)
@@ -2044,7 +2057,7 @@ func streamSessionSend(inst *session.Instance, sessionRef, profile string, turnI
 			break
 		}
 		// Refresh from DB in case the session was just created.
-		if _, freshInstances, _, loadErr := loadSessionData(profile); loadErr == nil {
+		if freshInstances, loadErr := loadSessionInstances(profile); loadErr == nil {
 			peers = freshInstances
 			if fi, _, _ := ResolveSession(sessionRef, freshInstances); fi != nil {
 				resolvedInst = fi

@@ -16,6 +16,7 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/costs"
 	"github.com/asheshgoplani/agent-deck/internal/logging"
 	"github.com/asheshgoplani/agent-deck/internal/session"
+	"github.com/asheshgoplani/agent-deck/internal/update"
 	"golang.org/x/time/rate"
 )
 
@@ -41,7 +42,10 @@ type Config struct {
 	ConfirmLinkOpen *bool
 	// FileLinkRoots are the absolute `[web] file_link_roots` directories
 	// GET /api/files may read (issue #2676). Empty turns the route off.
-	FileLinkRoots       []string
+	FileLinkRoots []string
+	// PhoneView is the effective [web] phone_view (or --phone-view): the
+	// browser switches to the phone layout on a phone-sized screen.
+	PhoneView           bool
 	MenuData            MenuDataLoader
 	PushVAPIDPublicKey  string
 	PushVAPIDPrivateKey string
@@ -58,6 +62,9 @@ func (c Config) confirmLinkOpen() bool {
 
 // Server wraps an HTTP server for Agent Deck web mode.
 type Server struct {
+	stateServerFields
+	remoteForwardFields
+
 	cfg         Config
 	httpServer  *http.Server
 	menuData    MenuDataLoader
@@ -108,6 +115,16 @@ type Server struct {
 	// streams (see trackInFlight). It is what Idle reports for the
 	// headless self-restart.
 	inFlight atomic.Int64
+
+	// updateInfoLoader reads the local update-check cache for
+	// /api/settings (update.CachedUpdateInfo; never the network).
+	// remoteVersionLoader reads the cached remote versions for
+	// /api/remotes (session.LoadRemoteVersions; never SSH). changelog
+	// overrides the embedded CHANGELOG.md for /api/whats-new. Tests inject
+	// all three.
+	updateInfoLoader    func(current string) (*update.UpdateInfo, error)
+	remoteVersionLoader func() map[string]session.RemoteVersionState
+	changelog           func() string
 }
 
 // NewServer creates a new web server with base routes and middleware.
@@ -136,6 +153,9 @@ func NewServer(cfg Config) *Server {
 		hookStatusLoader: defaultLoadHookStatuses,
 		annotationReader: &stateDBAnnotationReader{},
 		systemStats:      &systemStatsCache{},
+
+		updateInfoLoader:    update.CachedUpdateInfo,
+		remoteVersionLoader: session.LoadRemoteVersions,
 	}
 	s.annotationLoader = s.annotationReader.load
 	if s.remoteFleet == nil {
@@ -193,6 +213,7 @@ func NewServer(cfg Config) *Server {
 	mux.HandleFunc("/api/groups", s.handleGroupsCollection)
 	mux.HandleFunc("/api/groups/", s.handleGroupByPath)
 	mux.HandleFunc("/api/settings", s.handleSettings)
+	mux.HandleFunc("/api/whats-new", s.handleWhatsNew)
 	mux.HandleFunc("/api/path-suggestions", s.handlePathSuggestions)
 	mux.HandleFunc("/api/profiles", s.handleProfiles)
 	mux.HandleFunc("/api/push/config", s.handlePushConfig)
@@ -200,6 +221,7 @@ func NewServer(cfg Config) *Server {
 	mux.HandleFunc("/api/push/unsubscribe", s.handlePushUnsubscribe)
 	mux.HandleFunc("/api/push/presence", s.handlePushPresence)
 	mux.HandleFunc("/events/menu", s.handleMenuEvents)
+	mux.HandleFunc("/events/state", s.handleStateEvents)
 	mux.HandleFunc("/ws/session/", s.handleSessionWS)
 
 	// Feature routes (command center, costs, system, skills, MCPs) register
@@ -266,7 +288,11 @@ func (s *Server) Start() error {
 	if s.push != nil {
 		s.push.Start(s.baseCtx)
 	}
+	s.startVoiceProducer()
+	s.startRemoteStatusForward(s.remoteFwdNames, s.remoteFwdRunner)
 	err := s.listenAndServe()
+	s.stopRemoteStatusForward()
+	s.stopVoiceProducer()
 	if s.hookWatcher != nil {
 		s.hookWatcher.Stop()
 		s.hookWatcher = nil
@@ -333,6 +359,9 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	if f, ok := s.mutator.(pendingDeleteFinalizer); ok {
 		defer finalizePendingDeletesBounded(f, pendingDeleteFinalizeTimeout)
 	}
+	// The voice producer says "off" (reason stopped) before the server
+	// goes: a follower must never keep "listening" from a stopped producer.
+	s.stopVoiceProducer()
 	if s.cancelBase != nil {
 		// Signal long-lived handlers (SSE/WS) to stop promptly.
 		s.cancelBase()

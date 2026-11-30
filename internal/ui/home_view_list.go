@@ -708,8 +708,16 @@ func (h *Home) renderRemoteGroupItemSuffix(b *strings.Builder, item session.Item
 	versionState := h.remoteVersions[item.RemoteName]
 	poll, hasPoll := h.remotePolls[item.RemoteName]
 	pollActive := h.remotePollActive[item.RemoteName]
+	updating := h.remotePollUpdatingLocked(item.RemoteName)
 	rc := h.remotePollConfig[item.RemoteName]
 	h.remoteSessionsMu.RUnlock()
+	slowLinkUp := hasPoll && poll.LastPollError != "" && h.remotePollSlowLinkUp(item.RemoteName)
+	// refreshingNote is what an in-flight poll says: "refreshing…" at
+	// first, "updating" once it has run past remotePollUpdatingAfter.
+	refreshingNote := "· refreshing…"
+	if updating {
+		refreshingNote = "· updating"
+	}
 	kindMarker := ""
 	if kind := provider.DisplayKind(rc); kind != "" {
 		// A sandbox's host is an ssh alias that means nothing to the
@@ -722,7 +730,11 @@ func (h *Home) renderRemoteGroupItemSuffix(b *strings.Builder, item session.Item
 	}
 
 	trailer := h.renderRemoteLatencyMarker(item.RemoteName, selected)
-	if hasPoll && poll.LastPollError != "" {
+	if slowLinkUp {
+		// The poll timed out but the link answers: the host is slow, not
+		// gone. Its last good rows stay, dimmed (DESIGN decision 8).
+		trailer += " " + DimStyle.Render(h.remoteUpdatingNote(item.RemoteName))
+	} else if hasPoll && poll.LastPollError != "" {
 		if listWidth > 0 && listWidth < 60 {
 			trailer = " " + ErrorStyle.Render("· "+poll.LastPollError)
 		} else {
@@ -734,18 +746,22 @@ func (h *Home) renderRemoteGroupItemSuffix(b *strings.Builder, item session.Item
 	} else if hasPoll && poll.LastPollStatus == "unknown" && !fromCache {
 		trailer = " " + DimStyle.Render("· unknown")
 		if pollActive || fetching {
-			trailer += " " + DimStyle.Render("· refreshing…")
+			trailer += " " + DimStyle.Render(refreshingNote)
 		}
 	} else if fromCache {
 		// Honest staleness: this is the startup snapshot, not live state yet.
-		trailer = " " + DimStyle.Render("· cached, refreshing…")
-	} else if fetching {
+		if updating {
+			trailer = " " + DimStyle.Render("· cached, updating")
+		} else {
+			trailer = " " + DimStyle.Render("· cached, refreshing…")
+		}
+	} else if fetching || updating {
 		// A fetch is in flight: what is shown is the last answer, and the
 		// header says so instead of leaving the user to guess.
-		trailer += " " + DimStyle.Render("· refreshing…")
+		trailer += " " + DimStyle.Render(refreshingNote)
 	}
 
-	if hasPoll && poll.LastPollMS != nil && (poll.LastPollError == "" || listWidth == 0 || listWidth >= 60) {
+	if hasPoll && poll.LastPollMS != nil && (poll.LastPollError == "" || slowLinkUp || listWidth == 0 || listWidth >= 60) {
 		trailer += " " + DimStyle.Render(fmt.Sprintf("· poll %dms", *poll.LastPollMS))
 	}
 	if selected && (!hasPoll || poll.LastPollStatus != "auth_failed") {
@@ -884,19 +900,27 @@ func (h *Home) renderRemoteSessionItemAtWidth(b *strings.Builder, item session.I
 	if rs == nil {
 		return
 	}
+	// One freshness verdict per row (remote_sync.go remoteRowViewFor): a row
+	// a focus pass just refreshed is live, a slow host with its link up
+	// keeps last good rows dimmed, a host that is really gone shows "?".
+	view := h.remoteRowViewFor(item.RemoteName, rs.ID)
+	unavailable, stale := view.unavailable, view.stale
+	titleStyle := SessionTitleDefault
+	if !rs.Archived && !unavailable && !stale {
+		titleStyle = rowTitleStyle(session.Status(rs.Status))
+	}
+
 	if h.embeddedLayout && listWidth >= embeddedCardMinWidth {
 		statusIcon, statusStyle := remoteRowStatusGlyph(rs.Status, rs.Substate, rs.Archived)
-		// Same freshness rule as the classic row below: a failed/cached poll
-		// shows "?" and "last known"; a snapshot older than remoteRowStaleAge
-		// keeps its glyph but dims it and says how old it is. A green ● here
-		// was the one place a stale remote row still claimed a live session.
+		// Match the classic row's freshness markers for failed and aging polls.
 		staleNote := ""
-		if h.remotePollUnavailable(item.RemoteName) {
+		if unavailable {
 			statusIcon, statusStyle = "?", DimStyle
-			staleNote = " · last known"
-		} else if age, stale := h.remoteRowStale(item.RemoteName); stale {
+		} else if stale {
 			statusStyle = DimStyle
-			staleNote = " · status " + formatRemoteAge(age) + " old"
+		}
+		if note := view.note(); note != "" {
+			staleNote = " " + note
 		}
 		indent := strings.Repeat("  ", max(0, item.Level-1))
 		marker := "  "
@@ -918,7 +942,7 @@ func (h *Home) renderRemoteSessionItemAtWidth(b *strings.Builder, item session.I
 		if toolPrefix != "" {
 			first += GetToolStyle(strings.ToLower(rs.Tool)).Bold(true).Render(sidebarToolIcon(rs.Tool)) + " "
 		}
-		first = fitCellWidth(first+rs.Title, max(1, listWidth))
+		first = fitCellWidth(first+titleStyle.Render(rs.Title), max(1, listWidth))
 		secondText := strings.TrimSpace(rs.Status)
 		if rs.Archived {
 			secondText = "archived"
@@ -954,11 +978,9 @@ func (h *Home) renderRemoteSessionItemAtWidth(b *strings.Builder, item session.I
 	}
 
 	statusIcon, sStyle := remoteRowStatusGlyph(rs.Status, rs.Substate, rs.Archived)
-	unavailable := h.remotePollUnavailable(item.RemoteName)
 	if unavailable {
 		statusIcon, sStyle = "?", DimStyle
 	}
-	titleStyle := lipgloss.NewStyle().Foreground(ColorText)
 	if selected {
 		sStyle = SessionStatusSelStyle
 		titleStyle = SessionStatusSelStyle
@@ -999,8 +1021,8 @@ func (h *Home) renderRemoteSessionItemAtWidth(b *strings.Builder, item session.I
 
 	pendingStr := ""
 	if unavailable {
-		pendingStr = " " + DimStyle.Render("· last known")
-	} else if age, stale := h.remoteRowStale(item.RemoteName); stale {
+		pendingStr = " " + DimStyle.Render(view.note())
+	} else if stale {
 		// #2331: a poll that answers slowly (the remote's own status pass
 		// ran long under load) is not "unavailable" — it succeeded — but
 		// its snapshot can be tens of seconds old by the time this row
@@ -1009,7 +1031,7 @@ func (h *Home) renderRemoteSessionItemAtWidth(b *strings.Builder, item session.I
 		// is quietly stale despite the poll having gone fine. The glyph is
 		// dimmed with it: a full-colour ● next to "status 47s old" still
 		// read as "running now" (status-detection audit 2026-09-23).
-		pendingStr = " " + DimStyle.Render(fmt.Sprintf("· status %s old", formatRemoteAge(age)))
+		pendingStr = " " + DimStyle.Render(view.note())
 		if !selected {
 			sStyle = DimStyle
 		}

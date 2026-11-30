@@ -9,9 +9,9 @@ read-only transcript and pane reads named below.
 
 | Need | Command | Gate | Reference |
 | --- | --- | --- | --- |
-| Conversation rows for live and busy sessions | `recall timeline <session> --json [--since c] [--limit N] [--tail N] [--kinds a,b] [--skip-empty-body]`; older pages with `--before <before_cursor> --limit N`; a filtered answer resumes from `next_cursor` (probe `recall_timeline_kinds`) | `[recall] enabled` | docs/recall-timeline.md, "Rows" |
-| First screens of many sessions in one call | `recall timeline --json --tail N --sessions <id1>,<id2>,...` (at most 50); probe `version --json` for `recall_timeline_batch` in `features` | `[recall] enabled` | docs/recall-timeline.md, "First screens in one call" |
-| Live rows, status strip, send states | `recall follow <session> --after <cursor\|end> --jsonl [--status]` | `[recall] enabled` | same |
+| Conversation rows for live and busy sessions | `recall timeline <session> --json [--since c] [--limit N] [--tail N] [--kinds a,b] [--skip-empty-body]`; older pages with `--before <before_cursor> --limit N`; a filtered answer resumes from `next_cursor` (probe `recall_timeline_kinds`) | none locally; `[recall] enabled` for ssh exec/relay | docs/recall-timeline.md, "Rows" |
+| First screens of many sessions in one call | `recall timeline --json --tail N --sessions <id1>,<id2>,...` (at most 50); probe `version --json` for `recall_timeline_batch` in `features` | none locally; `[recall] enabled` for ssh exec/relay | docs/recall-timeline.md, "First screens in one call" |
+| Live rows, status strip, send states | `recall follow <session> --after <cursor\|end> --jsonl [--status]` | none locally; `[recall] enabled` for ssh exec/relay | same |
 | Status transitions without polling | `events follow --json --kind session.status,session.turn` | `[macapp] status_events` (status owners: TUI, notify daemon) | docs/events.md |
 | Transcript growth frames | `session.transcript` on the bus | `[macapp] transcript_events` (notify daemon) | docs/events.md |
 | Browser reports | `open <file\|url> [--session <id\|title>]`, `file bundle <dir\|file> --session <id>` | built-in | docs/macapp-open.md |
@@ -29,6 +29,8 @@ read-only transcript and pane reads named below.
 | Transcript location in listings | `transcript_path`, `claude_session_id` / `codex_session_id` in `list --json` and `remote sessions <name> --json` | none | docs/remote-recall.md |
 | Triggers: what wakes each session | `triggers --json [--session <id\|title>] [--host <remote>\|all]`, live updates with `events follow --json --kind session.trigger` (refetch the list on a frame, debounced); `triggers mute\|unmute <id> --json`, `triggers fires <id> --json`, `triggers run <id> --json`; remotes via `remote <name> triggers --json` (a host that cannot answer is `"unknown"` in `hosts`) | none | docs/triggers.md |
 | Remote conversations, status stream, send states | `remote <name> recall timeline\|follow …`, `remote <name> events follow --jsonl [--since c]`, `remote <name> session send-status <send-id> --json`; a forwarded follow ends (exit 0) when its stdin closes, so hold stdin open | the owner host's own gates | docs/remote-recall.md |
+
+The `[recall] enabled` gate on the rows reads is a transcript-egress default, not an access-control boundary: anyone with a shell on the box can read the transcript file or set `AGENTDECK_LOCAL_READ=1`. docs/recall-timeline.md, "Rows", has the full rule.
 
 ## Queued send
 
@@ -56,11 +58,17 @@ file) takes it from there:
 3. The child's result decides the next state: `submitted` when the harness
    confirmed it, `typed` otherwise. Only refusals that guarantee nothing was
    typed (`target_busy`, `composer_blocked`, Codex `acceptance_refused`)
-   go back to `queued` and are retried. Anything else (`menu_open`, a
-   readiness timeout, `no_evidence`, a crash) may have typed the text: the
-   record stays `typed` with `reason: "outcome unknown (…)"` and the
-   transcript decides. It is never `failed`, because a client that resends
-   on `failed` would double the message.
+   go back to `queued` and are retried. Anything else the child reports
+   (`menu_open`, a readiness timeout, `no_evidence`, a failure it printed)
+   may have typed the text: the record stays `typed` with
+   `reason: "outcome unknown (…)"` and the transcript decides. It is never
+   `failed`, because a client that resends on `failed` would double the
+   message. An attempt that left no result at all (the worker restarted or
+   a hung child was killed before the child wrote one, or the child exited
+   or crashed without one) is `uncertain` with verdict `unknown`: nothing
+   shows whether it was typed. It is never typed again, the transcript
+   watch still lands it on a matching row, and later sends for the target
+   go ahead.
 4. A separate watcher checks the native transcript from the byte offset before the
    send until the text lands: state `landed` with `landed_row_id`, the same
    id `recall timeline`/`follow` give that row. Only delivery counts: a user
@@ -83,7 +91,7 @@ file) takes it from there:
 
 Delivery is at most once. A worker that finds a `typing` record (its
 predecessor died mid-send) waits for the child, takes its result file, and
-without one settles the record `typed` with an unknown outcome. No worker
+without one settles the record `uncertain` with an unknown outcome. No worker
 ever types a record that has left `queued`.
 
 Send ids sort in send order, also for callers in the same millisecond.
@@ -105,7 +113,10 @@ agent-deck session queue cancel 01K5… --json
 {"id":"01K5…","outcome":"cancelled","state":"cancelled", …}
 ```
 
-`session show <id> --json` carries the same `queue` array. Entries are the
+`session show <id> --json` carries the same `queue` array, capped at the newest
+100 entries (still oldest first), with `queue_count` (the total) and
+`queue_truncated`. Pass `--queue-full` for every entry; `session queue list`
+is never capped. Entries are the
 durable queued sends of the session, oldest first, including finished ones
 until they are pruned; `text_preview` is the message with whitespace
 collapsed, at most 120 characters.

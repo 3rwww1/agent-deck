@@ -7,6 +7,111 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.16.42] - 2026-11-29
+
+### Highlights
+
+- Remotes with thousands of sessions poll fast again: the TUI and `remote sessions --json` now fetch only what changed since the last poll, and a live remote no longer shows as offline while a slow poll runs (see New features).
+- Get your dashboard back after a dropped connection: agent-deck offers to take over the old dashboard, and opt-in `[instances] dashboard_in_tmux` lets you reattach to it from any terminal (thanks @pochenai for the report) (see New features).
+- Voice: the voice desk (`agent-deck voice do`) turns a spoken sentence into a deck action, with safety rules, and the voice state is streamed live (see New features).
+- Security hardening for the conductor bridge, tmux input and remote output (see Security).
+
+### New features
+
+- Remote sync: `list --json --sync` sends only the changes since a saved cursor, and the remote client uses it with saved cursors and a bare channel feed. A remote on an older version falls back to the full list (#3297, #3302).
+- TUI: remotes are polled by scope with the focused one first, changes are pushed, and a remote that is still updating says so instead of showing its sessions as unknown (#3303).
+- Dashboard: the "already running for this profile" exit names the running dashboard (pid, start time, terminal) and offers to stop it and open the dashboard here. Opt-in `[instances] dashboard_in_tmux = true` runs the dashboard in its own tmux server, so typing `agent-deck` again reattaches to it, and the newest terminal takes it over (#3317, reported by @pochenai).
+- `agent-deck list --cached --json` is a status feed for tools that watch many sessions: existence, archive state, title, status and last substate, read without calling tmux (#3311).
+- Workers: a parent can archive its own workers that are definitely gone (crashed, exited or lost their pane) through the guarded archive (#3319).
+- Inbox: an idle Codex parent that opted in with `[inbox] wake_parents` is woken when its workers report (#3323, reported by @tarekrached).
+- Web: opt-in phone layout behind `[web] phone_view` (#3310, @ckjeter), with toasts in the phone shell and the Phone layout button under dialogs (#3325). With the key off, the web UI is unchanged.
+- Voice: `agent-deck voice do "<sentence>"` maps a heard sentence to a deck action (who is waiting, read, tell, find, status) with safety rules (#3171). Desk actions add launch, stop, restart, archive, search, workers, next, to-dos, open page and voice home (#3176).
+- Voice: the voice state is a live stream (`voice.state`, `voice.result`), relayed to stream hosts and served at `GET /events/state` (#3172).
+- Web: `agent-deck web --stream-remotes <remote>` (or `[web] stream_remotes`) adds the remotes' session status to `/events/state` (#3174).
+- Claude: opt-in `[claude] keep_history = true` keeps Claude Code transcripts forever by setting `cleanupPeriodDays` to at least 36500. Off by default (#3304).
+- First-run Welcome finds Antigravity CLI (`agy`) (#3320, reported by @Scott123180).
+
+### Fixes
+
+- Send: the state store is closed after every status poll, so a send worker waiting on a busy session no longer piles up open files and memory; a send that left no result is reported as uncertain, not typed (#3305, reported by @filip-ad).
+- Restart: a healthy idle session no longer turns into error after a restart (#3321, reported by @ckeller42).
+- Restart: a conversation that Claude Code's `EnterWorktree` moved into a worktree is resumed after a restart or reboot, instead of a blank start; when agent-deck cannot be sure which copy to resume, the pane says so before Claude starts (#3331, reported by @schperplata).
+- Idle timeouts: notify-daemon now stops sessions past their idle timeout while no TUI runs (#3315, reported by @AndreIntelas).
+- Remote: a session queued behind a group's `max_concurrent` cap explains the queue instead of failing to attach (#3318, reported by @dtvillafana, building on their fix).
+- tmux: with no `theme` key, no window background is set, so the terminal keeps its own background. `light`, `dark` and `system` are unchanged (#3307).
+- Workers: a worker's reports go to the sub-session that launched it, not to nobody or to the root (#3166, reported by @tarekrached).
+- Web: quiet sessions are no longer probed again on every menu reload, which cut tmux processes and CPU with many sessions (#3299, reported by @bautrey); a remote session removed while the link is up leaves the stream's remote list (#3301).
+- Web chat: a new session shows "No messages yet", and a failed older page no longer slows the regular polls (#3309, @ckjeter).
+- tmux: after a reboot or a dead tmux server, `list` answers session checks from one probe instead of hundreds of tmux calls (#3296).
+- Status: `config.toml` is read once per status pass, not once per session (#3300).
+- Voice: the final stop frame is offered for up to 2 s, and a refusal is logged (#3298).
+
+### Security
+
+- Conductor bridge: an image is uploaded only when it is a regular PNG, JPEG, GIF or WebP file of at most 10 MB inside the conductor's own folder, opened without following symlinks; log files get private permissions (#3312).
+- tmux: session folders are passed literally, and text sent into a pane drops escape sequences and control characters except tab and newline (#3314).
+- Remote: output from remote machines is cleaned of terminal control codes before it is shown, and malformed remote records are refused (#3322).
+
+### Tests and CI
+
+- Weekly visual baselines accepted for the reviewed web changes (#3324).
+
+Thanks to everyone who contributed to this release: @ckjeter for the code, and @pochenai, @filip-ad, @bautrey, @tarekrached, @AndreIntelas, @ckeller42, @dtvillafana, @Scott123180 and @schperplata for reports and fixes.
+
+## [1.16.41] - 2026-11-28
+
+### Highlights
+
+- Kimi Code is a built-in tool (thanks @astepanov83), and the web UI has a read-only Chat view next to Terminal (thanks @ckjeter) (see New features).
+- `agent-deck needs-me` lists every session waiting for you, across profiles and remotes; Antigravity sessions are bound to their conversation and can be forked (thanks @dtvillafana) (see New features).
+- Self-update installs are now serialized with a lock and replace the binary atomically, so two updates at once can no longer fail or leave the binary missing (see Fixes).
+- Security: gorilla/websocket is bumped for GO-2026-6278 (see Security).
+
+### New features
+
+- Kimi Code (`kimi`) is a built-in tool, with hook-based status and resume by its own session id (#3156, @astepanov83).
+- Web: a read-only Chat view next to Terminal, fed by the recall timeline (#3250, @ckjeter).
+- `agent-deck worktree checkpoint` saves a task's tracked edits and a note, and restores them into a new worktree (#3222, @ntmspavan).
+- TUI: Shift+H opens a shell in a remote session's worktree too (#3275, @dtvillafana).
+- `agent-deck needs-me [--json]` lists the sessions waiting for you, longest first, across every local profile and configured remote; `agent-deck voice state [--json]` reports the voice daemon's phase and which session the mic is on. Both are read-only (#3170).
+- Antigravity: conversation binding and session forking (#3234, @dtvillafana); `--model` for agy, and other profiles are checked before binding (#3290).
+- `add` and `launch` accept `--install-codex-hooks` to set up the Codex notify hook while creating the session (#3126, @ntmspavan).
+
+### Fixes
+
+- Status: a session stays running while a background agent waits for its own background work (#3280, @c2keesey); the waiting footer counter is bounded and interim wording is matched only in Claude Code's own text (#3291).
+- Update: self-update installs take a lock and replace the binary atomically; a second install waits or says an update is already in progress (#3248).
+- Send: `send --wait` stays inside one `--timeout`, and a bridge send that was killed is reported as unconfirmed, not failed (#3254).
+- `session show --json` caps the inlined send queue at the newest 100 entries (`queue_count`, `queue_truncated`, `--queue-full`) (#3260).
+- Notify: a headless `web --no-tui` no longer counts as a live TUI, so child status changes reach the parent (#3269, @AndreIntelas).
+- Remote: the poll ssh transport is compressed (much faster on slow links); a remote's error and exit code pass through for read commands (#3287, #3261).
+- Children: child rows use one read-only status pass, so a parent with many children no longer waits seconds per prompt (#3283, @c2keesey).
+- Worktrees: the default-branch fetch is bounded, so a dead transport cannot hang worktree creation (#3284, @c2keesey); a quick worktree fork keeps the `[claude]` launch options (#3281, @c2keesey).
+- TUI: the cursor stays on its row when remote rows change above it (#3282, @c2keesey); remote session titles keep their emphasis (#3267, @XSY-28).
+- Keys: Cyrillic input is preserved with extended keys off, and modifyOtherKeys is reset only when extended keys are off (#3286, @astepanov83; #3293).
+- Profiles: importing tmux sessions keeps their profile owner; restart, the duplicate sweep and old created_at values follow the same rule (#3285, @Oscar-Williams; #3292).
+- tmux: dead panes are probed without assuming base-index 0 (#3277, @3rwww1).
+- OpenCode 2.x sessions are looked up and resumed by id (#3276, @3rwww1).
+- CLI: `status` counts with the read-only update path (#3278, @3rwww1).
+- Pi: small follow-ups from earlier reviews (#3263, @fpmx3bp).
+- Web: fenced code inside list items stays in the list, ordered lists keep their start number, and fences opened four or more spaces deep are closed (#3249, @ckjeter; #3289).
+- Recall: the rows timeline is served with `[recall]` off (#3259).
+
+### Security
+
+- gorilla/websocket bumped to d67f41855da4 for GO-2026-6278 (mask keys from crypto/rand). Only the opt-in OpenClaw gateway client was affected (#3288).
+
+### Dependencies
+
+- Go minor and patch group bump (#3265).
+
+### Tests and CI
+
+- Flaky tests fixed: tmux pane cwd poll, web lazy-load race, TempDir cleanup in settle tests, kill probe uses tmux, control-mode attach through a pipe (#3257, #3251, #3256, #3279 and #3272 by @3rwww1); visualcheck goldens no longer depend on toast timing or the host (#3258).
+- CI: the red-on-base / green-on-head test check for fix PRs is fixed (#3214); ci-stalled-notify skips same-repo runs and serializes per PR (#3255).
+
+Thanks to everyone who contributed to this release: @astepanov83, @ckjeter, @ntmspavan, @dtvillafana, @c2keesey, @3rwww1, @AndreIntelas, @Oscar-Williams, @XSY-28, @fpmx3bp.
+
 ## [1.16.40] - 2026-11-22
 
 ### Highlights

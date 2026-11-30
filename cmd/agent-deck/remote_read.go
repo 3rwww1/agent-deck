@@ -6,7 +6,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"os"
 	"os/exec"
 	"strings"
 	"time"
@@ -95,10 +94,6 @@ type remoteReadRunner interface {
 	RunReadIO(context.Context, io.Reader, io.Writer, io.Writer, []byte, bool, ...string) error
 }
 
-func runRemoteRead(ctx context.Context, runner remoteReadRunner, name string, input io.Reader, args []string) (int, error) {
-	return runRemoteReadIO(ctx, runner, name, input, os.Stdout, os.Stderr, args)
-}
-
 func runRemoteReadIO(ctx context.Context, runner remoteReadRunner, name string, input io.Reader, stdout, stderr io.Writer, args []string) (int, error) {
 	unsupported := remoteUnsupportedAnswer(name, args)
 	follow := isRemoteFollow(args)
@@ -112,6 +107,13 @@ func runRemoteReadIO(ctx context.Context, runner remoteReadRunner, name string, 
 		return 0, nil
 	}
 	if err != nil {
+		// The remote ran and failed: its JSON error (or the unsupported
+		// answer) is already on stdout and its text on stderr, so pass its
+		// exit code through instead of the local "exit status N" wrapper.
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() > 0 {
+			return exitErr.ExitCode(), nil
+		}
 		return 1, err
 	}
 	return 0, nil

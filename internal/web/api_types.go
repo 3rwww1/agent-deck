@@ -137,6 +137,13 @@ type SettingsResponse struct {
 	ReadOnly     bool   `json:"readOnly"`
 	WebMutations bool   `json:"webMutations"`
 	Version      string `json:"version"`
+	// BuildDate is the build day ("YYYY-MM-DD"), "" when unknown.
+	// LatestVersion is the newest release in the local update-check cache
+	// ("" unknown; the handler never calls the network) and
+	// UpdateAvailable reports that it is newer than Version.
+	BuildDate       string `json:"buildDate"`
+	LatestVersion   string `json:"latestVersion"`
+	UpdateAvailable bool   `json:"updateAvailable"`
 
 	// show_only_installed_tools filter (issue #1259). ToolFilter reports the
 	// flag is on; VisibleTools lists the tool names that resolved on PATH (the
@@ -166,6 +173,9 @@ type SettingsResponse struct {
 	// (what `ls --hyperlink` emits) is this machine's file only when the
 	// host matches.
 	FileLinkHost string `json:"fileLinkHost"`
+	// PhoneView is the effective [web] phone_view (or --phone-view). The
+	// page itself carries it too, in index.html's agentdeck-phone-view meta.
+	PhoneView bool `json:"phoneView"`
 
 	// ModelCatalog carries the same model and effort lists the TUI dialog
 	// uses, keyed by picker tool name, so the web dialog shows models the

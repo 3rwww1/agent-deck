@@ -64,6 +64,18 @@ body[data-rail="hidden"] .rightrail { display: none; }
   color: var(--text-hi);
   letter-spacing: -0.01em;
 }
+.top-brand .brand-stack { display: flex; flex-direction: column; justify-content: center; }
+.topbar.has-version .brand-stack { line-height: 1.15; }
+/* Only with a version under it: keeps the fixture/dev layout (and its baselines) unchanged. */
+.topbar.has-version .brand-text { white-space: nowrap; }
+.top-brand .top-version {
+  align-self: flex-start;
+  background: transparent; border: 0; padding: 0; margin: 0;
+  font-family: var(--mono); font-size: 10px; line-height: 1.2;
+  color: var(--muted); cursor: pointer;
+}
+.top-brand .top-version:hover, .top-brand .top-version:focus-visible { color: var(--text); }
+.top-brand .top-version .top-version-update { color: var(--tn-yellow); }
 .top-brand .brand-text .dim {
   color: var(--muted);
   font-weight: 500;
@@ -594,6 +606,18 @@ body[data-rail="hidden"] .rightrail { display: none; }
 .kv .v.ok   { color: var(--tn-green); }
 .kv .v.warn { color: var(--tn-yellow); }
 .kv .v.err  { color: var(--tn-red); }
+.kv .v.calm { color: var(--tn-yellow); }
+.kv .link-btn { background: transparent; border: 0; padding: 0; font: inherit; color: var(--accent); cursor: pointer; text-decoration: underline; }
+
+/* What's new panel (version.js) */
+.dialog.whats-new { max-width: 520px; }
+.whats-new .wn-muted { font-family: var(--mono); font-size: 12px; color: var(--muted); }
+.whats-new .wn-head { font-family: var(--mono); font-size: 12px; color: var(--text-hi); margin-bottom: 4px; }
+.whats-new .wn-date { color: var(--muted); }
+.whats-new .wn-items { margin: 0; padding-left: 20px; font-size: 13px; line-height: 1.45; color: var(--text); list-style: disc outside; }
+.whats-new .wn-items li { display: list-item; margin-bottom: 8px; }
+.whats-new .wn-items li:last-child { margin-bottom: 0; }
+.whats-new .wn-items li::marker { color: var(--muted); }
 
 /* attach list (mcps, skills, children) */
 .attach-list { display: flex; flex-direction: column; gap: 4px; }
@@ -716,6 +740,11 @@ body[data-rail="hidden"] .rightrail { display: none; }
   padding: 0 4px; border: 1px solid var(--border); border-radius: 3px;
   color: var(--text); background: var(--panel-2);
 }
+
+/* version + update hint: secondary, never alarming */
+.footer .fversion { background: transparent; border: 0; padding: 0; font: inherit; color: var(--muted); cursor: pointer; }
+.footer .fversion:hover { color: var(--text); }
+.footer .fversion .fupdate { color: var(--tn-yellow); }
 
 /* ---------- dialogs ---------- */
 .overlay {
@@ -970,6 +999,8 @@ body[data-rail="hidden"] .rightrail { display: none; }
 .group-card.error::before   { background: var(--tn-red); }
 .fleet-remote-state { margin-left: auto; font-family: var(--mono); font-size: 10.5px; color: var(--tn-green); }
 .fleet-remote-state.offline { color: var(--tn-red); }
+.fleet-remote-version { font-family: var(--mono); font-size: 10px; color: var(--muted); }
+.fleet-remote-outdated { font-family: var(--mono); font-size: 10px; color: var(--tn-yellow); }
 .fleet-remote-age { padding: 0 12px 10px; font-family: var(--mono); font-size: 9.5px; color: var(--tn-amber); }
 .fleet-remote-empty, .fleet-remote-error {
   padding: 10px; border: 1px dashed var(--border); border-radius: 4px;
@@ -1093,6 +1124,12 @@ body[data-rail="hidden"] .rightrail { display: none; }
   .top-search { display: none; }
   .top-right { padding: 0 8px; gap: 4px; }
   .top-right select { display: none; }
+  /* Room for the version under the brand (only when one is shown): the
+     brand keeps its width, the empty middle gives up its padding and the
+     connection pill shows just its dot (state is in the dot colour and title). */
+  .topbar.has-version .top-brand { flex-shrink: 0; padding: 0 8px; gap: 6px; }
+  .topbar.has-version .top-mid { padding: 0; }
+  .topbar.has-version .conn-pill { font-size: 0; gap: 0; padding-left: 8px; padding-right: 8px; }
 
   .work-head {
     flex-wrap: wrap; gap: 6px; padding: 8px 10px; min-height: 0;
@@ -1510,3 +1547,78 @@ body[data-rail="hidden"] .rightrail { display: none; }
 .fleet-stats .stat.tone-ok .num   { color: var(--tn-green); }
 .fleet-stats .stat.tone-muted .num { color: var(--text-dim); }
 .kb-col.muted { border-top-color: var(--muted); }
+
+.session-view-toggle { display: flex; gap: 4px; }
+.session-view-toggle button {
+  padding: 4px 12px; border: 1px solid var(--border); border-radius: 4px;
+  background: var(--panel); color: var(--muted); cursor: pointer;
+}
+.session-view-toggle button[aria-pressed="true"] { color: var(--text-hi); border-color: var(--accent); }
+.session-terminal:not([hidden]) { display: flex; flex-direction: column; flex: 1; min-height: 0; }
+.session-chat {
+  flex: 1; min-height: 0; overflow: auto; overflow-anchor: none;
+  padding: 0 8px; overflow-wrap: anywhere;
+}
+.session-chat > * { margin: 10px 0; }
+.chat-user {
+  width: fit-content; max-width: 90%; margin-left: auto; padding: 8px 12px;
+  border-radius: 6px; background: var(--panel); border: 1px solid var(--border); white-space: pre-wrap;
+}
+.chat-tool summary { cursor: pointer; }
+div.chat-tool, .chat-tool summary, .chat-note { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.chat-note { color: var(--muted); }
+.session-chat pre { overflow-x: auto; }
+
+/* Narrow phones (<=380px, e.g. 360px): with the version under the brand, drop
+   the small logo so the right-side buttons still fit. */
+@media (max-width: 380px) {
+  .topbar.has-version .top-brand > svg { display: none; }
+}
+
+/* ==================== PHONE LAYOUT (opt-in, [web] phone_view) ==================== */
+.phone-loading { margin: 0; padding: 16px; color: var(--muted); background: var(--bg); height: 100%; }
+.phone-shell {
+  height: 100%; display: flex; flex-direction: column; overflow: hidden;
+  padding: env(safe-area-inset-top) env(safe-area-inset-right) calc(var(--keyboard-inset, 0px) + env(safe-area-inset-bottom)) env(safe-area-inset-left);
+  background: var(--bg); color: var(--text); font-size: 16px;
+}
+.phone-shell [hidden] { display: none !important; }
+.phone-shell button, .phone-return {
+  min-height: 44px; padding: 10px 12px; border: 1px solid var(--border); border-radius: var(--radius);
+  background: var(--card); color: var(--text); font: inherit; cursor: pointer;
+}
+.phone-shell button:focus-visible, .phone-return:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+.phone-shell [aria-pressed="true"] { color: var(--text-hi); border-color: var(--accent); background: var(--accent-soft); }
+.phone-screen, .phone-sessions, .phone-conversation { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; }
+.phone-header { display: flex; align-items: center; gap: 8px; padding: 6px 12px; border-bottom: 1px solid var(--border); flex-shrink: 0; }
+.phone-header h1 { flex: 1; min-width: 0; margin: 0; font-size: 18px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone-shell .phone-back { width: 44px; padding: 0; font-size: 22px; line-height: 1; }
+.phone-list { flex: 1; min-height: 0; overflow-y: auto; overflow-x: hidden; overscroll-behavior: contain; padding: 4px 12px 12px; }
+.phone-list > p { padding: 12px 0; color: var(--muted); }
+.phone-group { margin: 8px 0; padding-left: min(calc(var(--group-depth, 0) * 12px), 36px); }
+.phone-shell .phone-group-heading { width: 100%; display: flex; align-items: center; justify-content: space-between; gap: 8px; font-weight: 600; text-align: left; }
+.phone-group-name { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone-group-counts { display: inline-flex; align-items: center; gap: 8px; flex-shrink: 0; color: var(--muted); font-weight: normal; }
+.phone-group-attention { padding: 2px 6px; border: 1px solid var(--status-waiting); border-radius: 999px; color: var(--status-waiting); font-size: 12px; font-weight: 600; white-space: nowrap; }
+.phone-shell .phone-session { display: block; width: calc(100% - min(calc(var(--session-depth, 0) * 16px), 48px)); margin: 6px 0 0 min(calc(var(--session-depth, 0) * 16px), 48px); text-align: left; }
+.phone-session-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.phone-session-top strong { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone-session-meta { display: block; margin-top: 4px; font-size: 14px; color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.phone-status { flex-shrink: 0; font-size: 13px; color: var(--muted); white-space: nowrap; }
+.phone-status::before { content: ''; display: inline-block; width: 7px; height: 7px; margin-right: 5px; border-radius: 50%; background: var(--muted); }
+.phone-status[data-state="running"]::before { background: var(--status-running); }
+.phone-status[data-state="waiting"]::before { background: var(--status-waiting); }
+.phone-status[data-attention] { font-weight: 600; }
+.phone-status[data-attention="waiting"] { color: var(--status-waiting); }
+.phone-status[data-attention="decision"] { color: var(--purple); }
+.phone-status[data-attention="decision"]::before { background: var(--purple); border-radius: 1px; }
+.phone-status[data-attention="error"] { color: var(--status-error); }
+.phone-status[data-attention="error"]::before { background: var(--status-error); border-radius: 1px; transform: rotate(45deg); }
+.phone-tabs { display: flex; gap: 8px; padding: 8px 12px; flex-shrink: 0; }
+.phone-tabs button { flex: 1; }
+.phone-chat, .phone-terminal { flex: 1; min-height: 0; min-width: 0; display: flex; flex-direction: column; padding: 0 8px 8px; }
+.phone-chat .session-chat { font-size: 16px; line-height: 1.6; }
+.phone-terminal .term-frame { flex: 1; min-height: 0; }
+.phone-pending { padding: 12px; color: var(--muted); }
+/* Above the mobile tab bar (40), below the tweaks panel (55), dialog overlays (60) and toasts (70). */
+.phone-return { position: fixed; z-index: 50; right: 12px; bottom: calc(64px + env(safe-area-inset-bottom)); box-shadow: 0 6px 18px rgba(0, 0, 0, 0.25); }

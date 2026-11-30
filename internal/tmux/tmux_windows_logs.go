@@ -36,7 +36,8 @@ func LogDir() string {
 // working directory. Issue #1470.
 //
 // #2214: when workdir is given, the shell itself asserts it via cd rather than
-// trusting split-window's own -c alone — see cwdAssertCommand.
+// trusting split-window's own -c alone — see cwdAssertCommand. tmux
+// format-expands -c, so the path goes through FormatLiteral.
 func (s *Session) SplitShellPane(workdir string) error {
 	shell := os.Getenv("SHELL")
 	if shell == "" {
@@ -44,7 +45,7 @@ func (s *Session) SplitShellPane(workdir string) error {
 	}
 	args := []string{"split-window", "-h", "-t", s.Name}
 	if workdir != "" {
-		args = append(args, "-c", workdir, bashBinary, "-c", cwdAssertCommand(workdir, "exec "+shellescape.Quote(shell)))
+		args = append(args, "-c", FormatLiteral(workdir), bashBinary, "-c", cwdAssertCommand(workdir, "exec "+shellescape.Quote(shell)))
 	} else {
 		args = append(args, shell)
 	}
@@ -56,7 +57,8 @@ func (s *Session) SplitShellPane(workdir string) error {
 // window inherits the session's current working directory.
 //
 // #2214: when workdir is given, the shell itself asserts it via cd rather than
-// trusting new-window's own -c alone — see cwdAssertCommand.
+// trusting new-window's own -c alone — see cwdAssertCommand. tmux
+// format-expands -c, so the path goes through FormatLiteral.
 func (s *Session) NewShellWindow(workdir string) error {
 	shell := os.Getenv("SHELL")
 	if shell == "" {
@@ -64,7 +66,7 @@ func (s *Session) NewShellWindow(workdir string) error {
 	}
 	args := []string{"new-window", "-P", "-F", "#{window_id}", "-t", s.Name}
 	if workdir != "" {
-		args = append(args, "-c", workdir, bashBinary, "-c", cwdAssertCommand(workdir, "exec "+shellescape.Quote(shell)))
+		args = append(args, "-c", FormatLiteral(workdir), bashBinary, "-c", cwdAssertCommand(workdir, "exec "+shellescape.Quote(shell)))
 	} else {
 		args = append(args, shell)
 	}
@@ -571,7 +573,8 @@ func DiscoverAllTmuxSessions() ([]*Session, error) {
 	// one field that can legitimately contain a colon (a path component),
 	// and SplitN below relies on that so the path is never truncated at an
 	// embedded colon.
-	output, err := runBoundedOutput(DefaultSocketName(), "list-sessions", "-F",
+	socket := DefaultSocketName()
+	output, err := runBoundedOutput(socket, "list-sessions", "-F",
 		"#{session_name}:#{session_created}:#{pane_current_command}:#{pane_current_path}")
 	if err != nil {
 		// No sessions exist
@@ -610,6 +613,7 @@ func DiscoverAllTmuxSessions() ([]*Session, error) {
 		// Create session object
 		sess := &Session{
 			Name:        sessionName,
+			SocketName:  socket,
 			DisplayName: sessionName,
 			WorkDir:     workDir,
 			Created:     created,
