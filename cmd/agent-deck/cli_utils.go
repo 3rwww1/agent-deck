@@ -792,6 +792,7 @@ const (
 	ErrCodeSessionStopped     = "SESSION_STOPPED"
 	ErrCodeCoreDaemonRequired = "CORE_DAEMON_REQUIRED"
 	ErrCodeTaskTerminal       = "TASK_TERMINAL"
+	ErrCodeTaskContended      = "TASK_CONTENDED"
 	ErrCodeContextUnknown     = "CONTEXT_UNKNOWN"
 	ErrCodeIntakeFailed       = "INTAKE_FAILED"
 )
