@@ -114,12 +114,16 @@ func (s *StateDB) InsertMessage(m *MessageRow) error {
 	return withBusyRetry(func() error { return insertMessage(s.db, m) })
 }
 
-// InsertMessageWithTask stores m, the context it names and t in one
-// transaction, so a crash never leaves a task without its message. A nil t
-// stores the message alone, as a plain send does.
-func (s *StateDB) InsertMessageWithTask(m *MessageRow, t *TaskRow) error {
+// InsertMessageWithTask stores m, the context it names, t and t's push
+// targets in one transaction, so a crash never leaves a task without its
+// message or a target that missed the first state change. A nil t stores the
+// message alone, as a plain send does, and then takes no targets.
+func (s *StateDB) InsertMessageWithTask(m *MessageRow, t *TaskRow, targets []PushTargetRow) error {
 	if err := checkMessageRole(m); err != nil {
 		return err
+	}
+	if t == nil && len(targets) > 0 {
+		return fmt.Errorf("statedb: insert message %s: push targets need a task", m.ID)
 	}
 	return withBusyRetry(func() error {
 		tx, err := s.db.Begin()
@@ -137,6 +141,11 @@ func (s *StateDB) InsertMessageWithTask(m *MessageRow, t *TaskRow) error {
 		}
 		if t != nil {
 			if err := insertTask(tx, t); err != nil {
+				return err
+			}
+		}
+		for i := range targets {
+			if err := insertPushTarget(tx, &targets[i]); err != nil {
 				return err
 			}
 		}

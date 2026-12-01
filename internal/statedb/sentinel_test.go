@@ -63,3 +63,39 @@ func TestSentinelScans_PendingTurnsDoneOnce(t *testing.T) {
 		t.Fatalf("a repeated insert re-opened a done row: %+v", got)
 	}
 }
+
+// A lifecycle hook drains only its own session's rows, so a slow transcript never stalls another session's hook.
+func TestSentinelScans_ListPendingForOneSession(t *testing.T) {
+	db := newTestDB(t)
+	at := time.UnixMilli(1_780_000_000_000)
+	for _, r := range []SentinelScanRow{
+		{SessionID: "s-1", TranscriptPath: "/t/a.jsonl", Offset: 10, Status: SentinelScanPending, CreatedAt: at.Add(time.Second), UpdatedAt: at},
+		{SessionID: "s-2", TranscriptPath: "/t/b.jsonl", Offset: 5, Status: SentinelScanPending, CreatedAt: at, UpdatedAt: at},
+		{SessionID: "s-1", TranscriptPath: "/t/a.jsonl", Offset: 3, Status: SentinelScanPending, CreatedAt: at, UpdatedAt: at},
+		{SessionID: "s-1", TranscriptPath: "/t/a.jsonl", Offset: 1, Status: SentinelScanPending, CreatedAt: at, UpdatedAt: at},
+	} {
+		if err := db.InsertSentinelScan(&r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if ok, err := db.MarkSentinelScanDone("s-1", "/t/a.jsonl", 1, at); err != nil || !ok {
+		t.Fatalf("MarkSentinelScanDone = %v, %v", ok, err)
+	}
+	got, err := db.ListPendingSentinelScansFor("s-1")
+	if err != nil {
+		t.Fatalf("ListPendingSentinelScansFor: %v", err)
+	}
+	var offsets []int64
+	for _, r := range got {
+		if r.SessionID != "s-1" {
+			t.Fatalf("row of another session listed: %+v", r)
+		}
+		offsets = append(offsets, r.Offset)
+	}
+	if !reflect.DeepEqual(offsets, []int64{3, 10}) {
+		t.Fatalf("offsets = %v, want [3 10] oldest first", offsets)
+	}
+	if all, err := db.ListPendingSentinelScans(); err != nil || len(all) != 3 {
+		t.Fatalf("ListPendingSentinelScans = %+v, %v; want every session's 3 pending rows", all, err)
+	}
+}

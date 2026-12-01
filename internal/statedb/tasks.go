@@ -116,6 +116,29 @@ func insertTask(e execer, t *TaskRow) error {
 // command that changed the state.
 const DeliveryLease = 30 * time.Second
 
+// MaxTaskInlineBytes caps the summed inline size of one task's artifacts.
+const MaxTaskInlineBytes = 64 << 10
+
+// ArtifactsTooLargeError refuses a transition whose artifacts would bring
+// the task's inline bytes past Limit; nothing of the transition is written.
+type ArtifactsTooLargeError struct {
+	TaskID      string
+	InlineBytes int
+	Limit       int
+}
+
+func (e *ArtifactsTooLargeError) Error() string {
+	return fmt.Sprintf("statedb: artifacts of task %s reach %d inline bytes, past the %d limit", e.TaskID, e.InlineBytes, e.Limit)
+}
+
+func isTerminalTaskState(state string) bool {
+	switch state {
+	case "completed", "failed", "canceled", "rejected":
+		return true
+	}
+	return false
+}
+
 // TaskNotice is one notification a state change owes Recipient, with the
 // notification message every retry resends.
 type TaskNotice struct {
@@ -123,25 +146,30 @@ type TaskNotice struct {
 	Message   MessageRow
 }
 
-// TaskTransition is one state change and the outbox rows it owes. Push
-// gives every push target of the task a delivery row, with ids from NewID.
+// TaskTransition is one state change and the rows it owes. Push gives every
+// push target of the task a delivery row, with ids from NewID. Artifacts and
+// HistoryMessage are written only when the change is applied.
 type TaskTransition struct {
-	TaskID  string
-	SeenSeq int64
-	State   string
-	Reason  string
-	At      time.Time
-	Notices []TaskNotice
-	Push    bool
-	NewID   func() string
+	TaskID         string
+	SeenSeq        int64
+	State          string
+	Reason         string
+	At             time.Time
+	Notices        []TaskNotice
+	Push           bool
+	NewID          func() string
+	Artifacts      []TaskArtifactRow
+	HistoryMessage *MessageRow
 }
 
 // ApplyTaskTransition sets the task's state and reason only while its
 // state_seq is still tr.SeenSeq, and writes the notifications, their
-// messages and the push deliveries in the same transaction. It returns the
-// new state_seq. Of two writers that read the same seq, one gets true; a
-// missing task also gets false, and a false writes nothing. Which moves are
-// allowed is the caller's rule, not the store's.
+// messages, the push deliveries, the artifacts and the history message in
+// the same transaction. A terminal move also settles a pending ETA notice.
+// It returns the new state_seq. Of two writers that read the same seq, one
+// gets true; a missing task also gets false, and a false writes nothing.
+// Artifacts past MaxTaskInlineBytes return *ArtifactsTooLargeError and write
+// nothing either. Which moves are allowed is the caller's rule, not the store's.
 func (s *StateDB) ApplyTaskTransition(tr *TaskTransition) (int64, bool, error) {
 	var seq int64
 	var applied bool
@@ -150,6 +178,10 @@ func (s *StateDB) ApplyTaskTransition(tr *TaskTransition) (int64, bool, error) {
 		seq, applied, err = s.applyTaskTransition(tr)
 		return err
 	})
+	var tooLarge *ArtifactsTooLargeError
+	if errors.As(err, &tooLarge) {
+		return 0, false, err
+	}
 	if err != nil {
 		return 0, false, fmt.Errorf("statedb: apply transition of task %s to %s: %w", tr.TaskID, tr.State, err)
 	}
@@ -164,14 +196,40 @@ func (s *StateDB) applyTaskTransition(tr *TaskTransition) (int64, bool, error) {
 	defer func() { _ = tx.Rollback() }()
 	var seq int64
 	err = tx.QueryRow(`
-		UPDATE tasks SET state = ?, state_reason = ?, state_seq = state_seq + 1, updated_at = ?
+		UPDATE tasks SET state = ?, state_reason = ?, state_seq = state_seq + 1, updated_at = ?,
+			eta_notified_at = CASE WHEN ? AND eta_notified_at IS NULL THEN ? ELSE eta_notified_at END
 		WHERE id = ? AND state_seq = ? RETURNING state_seq
-	`, tr.State, tr.Reason, tr.At.UnixMilli(), tr.TaskID, tr.SeenSeq).Scan(&seq)
+	`, tr.State, tr.Reason, tr.At.UnixMilli(), isTerminalTaskState(tr.State), tr.At.UnixMilli(), tr.TaskID, tr.SeenSeq).Scan(&seq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}
 	if err != nil {
 		return 0, false, err
+	}
+	if len(tr.Artifacts) > 0 {
+		var inline int
+		if err := tx.QueryRow(`SELECT COALESCE(SUM(inline_bytes), 0) FROM task_artifacts WHERE task_id = ?`, tr.TaskID).Scan(&inline); err != nil {
+			return 0, false, err
+		}
+		for i := range tr.Artifacts {
+			inline += tr.Artifacts[i].InlineBytes
+		}
+		if inline > MaxTaskInlineBytes {
+			return 0, false, &ArtifactsTooLargeError{TaskID: tr.TaskID, InlineBytes: inline, Limit: MaxTaskInlineBytes}
+		}
+		for i := range tr.Artifacts {
+			if err := insertTaskArtifact(tx, &tr.Artifacts[i]); err != nil {
+				return 0, false, err
+			}
+		}
+	}
+	if tr.HistoryMessage != nil {
+		if err := checkMessageRole(tr.HistoryMessage); err != nil {
+			return 0, false, err
+		}
+		if err := insertMessage(tx, tr.HistoryMessage); err != nil {
+			return 0, false, err
+		}
 	}
 	lease := tr.At.Add(DeliveryLease)
 	notified := map[string]bool{}
@@ -241,16 +299,12 @@ type TaskArtifactRow struct {
 	CreatedAt   time.Time
 }
 
-// InsertTaskArtifact stores a. The 64 KB inline cap is the caller's check,
-// read through TaskInlineBytes.
-func (s *StateDB) InsertTaskArtifact(a *TaskArtifactRow) error {
-	err := withBusyRetry(func() error {
-		_, err := s.db.Exec(`
-			INSERT OR IGNORE INTO task_artifacts (id, task_id, name, parts_json, inline_bytes, created_at)
-			VALUES (?, ?, ?, ?, ?, ?)
-		`, a.ID, a.TaskID, a.Name, string(a.PartsJSON), a.InlineBytes, a.CreatedAt.UnixMilli())
-		return err
-	})
+// Artifacts enter only through ApplyTaskTransition, which owns the inline cap.
+func insertTaskArtifact(e execer, a *TaskArtifactRow) error {
+	_, err := e.Exec(`
+		INSERT OR IGNORE INTO task_artifacts (id, task_id, name, parts_json, inline_bytes, created_at)
+		VALUES (?, ?, ?, ?, ?, ?)
+	`, a.ID, a.TaskID, a.Name, string(a.PartsJSON), a.InlineBytes, a.CreatedAt.UnixMilli())
 	if err != nil {
 		return fmt.Errorf("statedb: insert artifact %s: %w", a.ID, err)
 	}
@@ -337,6 +391,21 @@ func (s *StateDB) ListPendingTaskNotifications(recipient string) ([]TaskNotifica
 	`, recipient, NotificationPending)
 	if err != nil {
 		return nil, fmt.Errorf("statedb: list pending notifications for %s: %w", recipient, err)
+	}
+	return out, nil
+}
+
+// ListPendingTaskNotificationsForTask returns the pending notifications of
+// one state change of taskID, whatever their next attempt, so the command
+// that made the change can make the first attempt inside the lease.
+func (s *StateDB) ListPendingTaskNotificationsForTask(taskID string, stateSeq int64) ([]TaskNotificationRow, error) {
+	out, err := s.queryTaskNotifications(`
+		SELECT `+taskNotificationColumns+`
+		FROM task_notifications WHERE task_id = ? AND state_seq = ? AND status = ?
+		ORDER BY created_at, recipient_session
+	`, taskID, stateSeq, NotificationPending)
+	if err != nil {
+		return nil, fmt.Errorf("statedb: list pending notifications of task %s at seq %d: %w", taskID, stateSeq, err)
 	}
 	return out, nil
 }

@@ -40,6 +40,10 @@ const (
 	DeliveryAbandoned = "abandoned"
 )
 
+// PushClaimLease outlasts the 30-second push command timeout, so no retry
+// pass claims a delivery whose command may still be running.
+const PushClaimLease = 45 * time.Second
+
 func migratePush(e execer) error {
 	if _, err := e.Exec(pushTargetsSchema); err != nil {
 		return fmt.Errorf("statedb: create push_targets: %w", err)
@@ -59,13 +63,23 @@ type PushTargetRow struct {
 	CreatedAt time.Time
 }
 
-// InsertPushTarget stores p. A repeated insert of the same id is a no-op.
-func (s *StateDB) InsertPushTarget(p *PushTargetRow) error {
-	err := withBusyRetry(func() error {
-		_, err := s.db.Exec(`INSERT OR IGNORE INTO push_targets (id, task_id, argv_json, created_at) VALUES (?, ?, ?, ?)`,
-			p.ID, p.TaskID, string(p.ArgvJSON), p.CreatedAt.UnixMilli())
-		return err
-	})
+// AddPushTarget stores p only while its task's state_seq is still seenSeq,
+// so a target never misses a state change it raced with. A missing task, a
+// moved seq or a repeated id returns false.
+func (s *StateDB) AddPushTarget(p *PushTargetRow, seenSeq int64) (bool, error) {
+	added, err := s.execAffected(`
+		INSERT OR IGNORE INTO push_targets (id, task_id, argv_json, created_at)
+		SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM tasks WHERE id = ? AND state_seq = ?)
+	`, p.ID, p.TaskID, string(p.ArgvJSON), p.CreatedAt.UnixMilli(), p.TaskID, seenSeq)
+	if err != nil {
+		return false, fmt.Errorf("statedb: add push target %s: %w", p.ID, err)
+	}
+	return added, nil
+}
+
+func insertPushTarget(e execer, p *PushTargetRow) error {
+	_, err := e.Exec(`INSERT OR IGNORE INTO push_targets (id, task_id, argv_json, created_at) VALUES (?, ?, ?, ?)`,
+		p.ID, p.TaskID, string(p.ArgvJSON), p.CreatedAt.UnixMilli())
 	if err != nil {
 		return fmt.Errorf("statedb: insert push target %s: %w", p.ID, err)
 	}
@@ -162,14 +176,14 @@ func listPushTargetIDs(tx *sql.Tx, taskID string) ([]string, error) {
 }
 
 // ClaimPushDelivery takes the next attempt of delivery id before it runs:
-// it counts the attempt and moves next_attempt_at to next, the lease, only
-// while the row is pending with seenAttempts attempts. Of two callers that
+// it counts the attempt and moves next_attempt_at to now plus
+// PushClaimLease, only while the row is pending with seenAttempts attempts. Of two callers that
 // read the same row, one gets true.
-func (s *StateDB) ClaimPushDelivery(id string, seenAttempts int, next time.Time) (bool, error) {
+func (s *StateDB) ClaimPushDelivery(id string, seenAttempts int, now time.Time) (bool, error) {
 	ok, err := s.execAffected(`
 		UPDATE push_deliveries SET attempts = attempts + 1, next_attempt_at = ?
 		WHERE id = ? AND status = ? AND attempts = ?
-	`, nullableMillis(next), id, DeliveryPending, seenAttempts)
+	`, now.Add(PushClaimLease).UnixMilli(), id, DeliveryPending, seenAttempts)
 	if err != nil {
 		return false, fmt.Errorf("statedb: claim push delivery %s: %w", id, err)
 	}
@@ -193,14 +207,40 @@ func (s *StateDB) RecordPushResult(id string, attempts int, status string, next 
 // ListDuePushDeliveries returns the pending deliveries whose next attempt is
 // at or before now, soonest first.
 func (s *StateDB) ListDuePushDeliveries(now time.Time) ([]PushDeliveryRow, error) {
-	rows, err := s.db.Query(`
-		SELECT id, push_target_id, state_seq, task_state, status, attempts, first_attempt_at, next_attempt_at, last_error
+	out, err := s.queryPushDeliveries(`
+		SELECT `+pushDeliveryColumns+`
 		FROM push_deliveries
 		WHERE status = ? AND next_attempt_at IS NOT NULL AND next_attempt_at <= ?
 		ORDER BY next_attempt_at, id
 	`, DeliveryPending, now.UnixMilli())
 	if err != nil {
 		return nil, fmt.Errorf("statedb: list due push deliveries: %w", err)
+	}
+	return out, nil
+}
+
+// ListPendingPushDeliveriesForTask returns the pending deliveries of one
+// state change of taskID, whatever their next attempt, so the command that
+// made the change can make the first attempt inside the lease.
+func (s *StateDB) ListPendingPushDeliveriesForTask(taskID string, stateSeq int64) ([]PushDeliveryRow, error) {
+	out, err := s.queryPushDeliveries(`
+		SELECT d.id, d.push_target_id, d.state_seq, d.task_state, d.status, d.attempts, d.first_attempt_at, d.next_attempt_at, d.last_error
+		FROM push_deliveries d JOIN push_targets p ON p.id = d.push_target_id
+		WHERE p.task_id = ? AND d.state_seq = ? AND d.status = ?
+		ORDER BY d.id
+	`, taskID, stateSeq, DeliveryPending)
+	if err != nil {
+		return nil, fmt.Errorf("statedb: list pending push deliveries of task %s at seq %d: %w", taskID, stateSeq, err)
+	}
+	return out, nil
+}
+
+const pushDeliveryColumns = `id, push_target_id, state_seq, task_state, status, attempts, first_attempt_at, next_attempt_at, last_error`
+
+func (s *StateDB) queryPushDeliveries(query string, args ...any) ([]PushDeliveryRow, error) {
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
 	}
 	defer rows.Close()
 	var out []PushDeliveryRow
@@ -209,13 +249,13 @@ func (s *StateDB) ListDuePushDeliveries(now time.Time) ([]PushDeliveryRow, error
 		var first int64
 		var next sql.NullInt64
 		if err := rows.Scan(&d.ID, &d.PushTargetID, &d.StateSeq, &d.TaskState, &d.Status, &d.Attempts, &first, &next, &d.LastError); err != nil {
-			return nil, fmt.Errorf("statedb: scan push delivery: %w", err)
+			return nil, fmt.Errorf("scan push delivery: %w", err)
 		}
 		d.FirstAttemptAt, d.NextAttemptAt = time.UnixMilli(first), timeFromNullMillis(next)
 		out = append(out, d)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("statedb: list due push deliveries: %w", err)
+		return nil, err
 	}
 	return out, nil
 }
