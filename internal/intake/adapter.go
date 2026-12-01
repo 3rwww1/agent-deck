@@ -86,11 +86,20 @@ func waitReady(ctx context.Context, a Adapter, inst *session.Instance, interval,
 	}
 }
 
-// withSendLock runs deliver while holding inst's send lock, the lock
-// `session send` takes, so two senders never interleave on one target.
-func withSendLock(inst *session.Instance, wait time.Duration, deliver func() error) (Receipt, error) {
+// withSendLock runs prepare then write under inst's send lock, the one `session send` takes.
+func withSendLock(ctx context.Context, inst *session.Instance, wait time.Duration, prepare, write func() error) (Receipt, error) {
 	if inst == nil {
 		err := errors.New("no target session")
+		return failed(err), err
+	}
+	if err := ctx.Err(); err != nil {
+		return failed(err), err
+	}
+	if deadline, ok := ctx.Deadline(); ok {
+		wait = min(wait, time.Until(deadline))
+	}
+	if wait <= 0 {
+		err := context.DeadlineExceeded
 		return failed(err), err
 	}
 	lock, err := session.AcquireSendLock(inst.ID, wait)
@@ -99,7 +108,20 @@ func withSendLock(inst *session.Instance, wait time.Duration, deliver func() err
 		return failed(err), err
 	}
 	defer lock.Release()
-	if err := deliver(); err != nil {
+	// The lock wait can outlast a context that has no deadline but gets canceled.
+	if err := ctx.Err(); err != nil {
+		return failed(err), err
+	}
+	if prepare != nil {
+		if err := prepare(); err != nil {
+			return failed(err), err
+		}
+		// prepare can outlast the deadline, and a write that starts late breaks the claim lease.
+		if err := ctx.Err(); err != nil {
+			return failed(err), err
+		}
+	}
+	if err := write(); err != nil {
 		return failed(err), err
 	}
 	return accepted(), nil

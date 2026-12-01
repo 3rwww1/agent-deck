@@ -27,7 +27,7 @@ func (a *openCodeAdapter) Ready(ctx context.Context, inst *session.Instance) err
 }
 
 func (a *openCodeAdapter) Deliver(ctx context.Context, inst *session.Instance, text string) (Receipt, error) {
-	return withSendLock(inst, a.lockWait, func() error {
+	return withSendLock(ctx, inst, a.lockWait, nil, func() error {
 		if err := a.queue(inst, ctx, text); err != nil {
 			return fmt.Errorf("queueing on the OpenCode session of %s: %w", inst.ID, err)
 		}
