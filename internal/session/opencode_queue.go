@@ -13,14 +13,9 @@ import (
 // session API, never through terminal keystrokes. A missing session identity or
 // unconfirmed response fails closed; ambiguous outcomes are not retried.
 func (i *Instance) QueueOpenCodePrompt(ctx context.Context, text string) error {
-	if i == nil || i.Tool != "opencode" {
-		return fmt.Errorf("native queue requires an OpenCode session")
-	}
-	i.mu.RLock()
-	id, project := i.OpenCodeSessionID, i.ProjectPath
-	i.mu.RUnlock()
-	if !strings.HasPrefix(id, "ses_") || strings.ContainsAny(id, " \t\r\n") {
-		return fmt.Errorf("message not queued: OpenCode session identity is unavailable")
+	id, project, err := i.openCodeQueueTarget()
+	if err != nil {
+		return fmt.Errorf("message not queued: %w", err)
 	}
 	body, err := json.Marshal(struct {
 		Text     string `json:"text"`
@@ -53,4 +48,34 @@ func (i *Instance) QueueOpenCodePrompt(ctx context.Context, text string) error {
 		return fmt.Errorf("queue acceptance unconfirmed (not retried): unexpected session API response")
 	}
 	return nil
+}
+
+// OpenCodeIntakeReady reports whether the session API answers for this
+// session's identity, so a message is only queued once it can be accepted.
+func (i *Instance) OpenCodeIntakeReady(ctx context.Context) error {
+	id, project, err := i.openCodeQueueTarget()
+	if err != nil {
+		return err
+	}
+	binary, ok := i.openCodeLaunchBinary()
+	if !ok {
+		return fmt.Errorf("configured OpenCode binary is unavailable")
+	}
+	if _, err := runOpenCodeServiceCallContext(ctx, binary, project, "session.get", id, ""); err != nil {
+		return fmt.Errorf("asking the OpenCode session API about session %s: %w", id, err)
+	}
+	return nil
+}
+
+func (i *Instance) openCodeQueueTarget() (id, project string, err error) {
+	if i == nil || i.Tool != "opencode" {
+		return "", "", fmt.Errorf("native queue requires an OpenCode session")
+	}
+	i.mu.RLock()
+	id, project = i.OpenCodeSessionID, i.ProjectPath
+	i.mu.RUnlock()
+	if !strings.HasPrefix(id, "ses_") || strings.ContainsAny(id, " \t\r\n") {
+		return "", "", fmt.Errorf("OpenCode session identity is unavailable")
+	}
+	return id, project, nil
 }
