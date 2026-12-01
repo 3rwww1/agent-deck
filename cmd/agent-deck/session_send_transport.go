@@ -61,7 +61,7 @@ var selectorLevelReasons = map[send.UnavailableReason]bool{
 
 // transportInputs bundles chooseSendTransport's inputs so it stays a pure,
 // table-testable decision function. resolve is a seam: production code
-// passes a closure over resolveClaudeSocketTargetForInstance, tests pass a
+// passes a closure over session.ResolveClaudeSocketTarget, tests pass a
 // stub so resolver branches (dead pid, procStart drift, out-of-tree record,
 // ...) don't need real filesystem state or a live process. It takes no
 // arguments because resolution is per-INSTANCE, not per-session-ID: the
@@ -167,54 +167,6 @@ func chooseSendTransport(in transportInputs) (sendTransport, send.UnavailableRea
 	return transportSocket, "", target
 }
 
-// resolveClaudeSocketTargetForInstance is chooseSendTransport's production
-// resolve implementation. It resolves against the INSTANCE, not a bare
-// session ID: the config dir is the one this instance actually runs under
-// (account, conductor, group, profile, worker scratch — not $HOME/.claude,
-// which is a different account's records whenever the session selects one),
-// and the record is disambiguated by membership in this session's own tmux
-// pane process tree rather than by which per-PID file was written most
-// recently. Both corrections come from the maintainer review of #2100: the
-// old resolver could address a live process belonging to another account or
-// another window on the same conversation id.
-//
-// Every failure here is a pre-write refusal (*send.Unavailable), so the
-// caller falls back to tmux exactly as it does for a dead pid. In
-// particular a pane-tree probe error is ReasonNotInPaneTree, not a silent
-// pass: an incomplete forest cannot prove membership, and guessing is the
-// failure mode this function exists to remove.
-//
-// session.ClaudeSessionRecordsIn returns send.ClaudeSocketRecord (a type
-// alias, not a separate struct — see claude_title_reconcile.go), so no
-// field-by-field conversion is needed.
-func resolveClaudeSocketTargetForInstance(inst *session.Instance) (send.ClaudeSocketTarget, error) {
-	if inst == nil {
-		return send.ClaudeSocketTarget{}, &send.Unavailable{Reason: send.ReasonNoRecord}
-	}
-	claudeDir := session.ClaudeConfigDirForSend(inst)
-	if claudeDir == "" {
-		return send.ClaudeSocketTarget{}, &send.Unavailable{Reason: send.ReasonNoRecord}
-	}
-
-	records := session.ClaudeSessionRecordsIn(claudeDir, inst.ClaudeSessionID)
-	if len(records) == 0 {
-		return send.ClaudeSocketTarget{}, &send.Unavailable{Reason: send.ReasonNoRecord}
-	}
-
-	panePIDs, err := inst.PaneProcessTreePIDs()
-	if err != nil {
-		return send.ClaudeSocketTarget{}, &send.Unavailable{Reason: send.ReasonNotInPaneTree, Err: err}
-	}
-
-	rec, err := send.SelectClaudeSocketRecord(records, panePIDs)
-	if err != nil {
-		return send.ClaudeSocketTarget{}, err
-	}
-	// Same claudeDir the records came from: liveness, procStart, uid and the
-	// key file must all be keyed to the account this instance runs under.
-	return send.ResolveClaudeSocketTarget(rec, claudeDir)
-}
-
 // loadUserConfigForSend is a seam over session.LoadUserConfig so
 // sendTransportFromConfig is table-testable with an injected loader error,
 // without touching a real config.toml.
@@ -257,7 +209,7 @@ var sendTargetLockWait = session.SendTargetLockWait
 // performSend is the delivery-leg core of handleSessionSend (#2089): decide
 // tmux vs. Claude's messaging socket via chooseSendTransport, then execute
 // it. hookStatus, resolve and sendFn are seams (all nil in production,
-// defaulting to no hook-driven status, resolveClaudeSocketTargetForInstance
+// defaulting to no hook-driven status, session.ResolveClaudeSocketTarget
 // and send.SendOverClaudeSocket) so tests can exercise the
 // socket-write-failure / no-tmux-call and explicit-tmux-pin cases without a
 // real live Claude process.
@@ -297,7 +249,7 @@ func performSend(
 	sendFn func(send.ClaudeSocketTarget, string) (string, error),
 ) (sendDeliveryResult, error) {
 	if resolve == nil {
-		resolve = resolveClaudeSocketTargetForInstance
+		resolve = session.ResolveClaudeSocketTarget
 	}
 	// Messaging audit P2-2 (#2104): one sender at a time per target. The lock
 	// spans the readiness guard, the paste, the Enter and the verification
