@@ -81,3 +81,54 @@ func TestQueueOpenCodePromptRequiresIdentity(t *testing.T) {
 		}
 	}
 }
+
+// TestOpenCodeIntakeReady asks the session API about the target before a delivery is attempted.
+func TestOpenCodeIntakeReady(t *testing.T) {
+	for _, tc := range []struct {
+		name, exit string
+		wantErr    bool
+	}{
+		{"answers", "0", false},
+		{"cli-error", "1", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			launcher := filepath.Join(dir, "opencode2")
+			isolateOpenCodeConfig(t, launcher)
+			argsFile := filepath.Join(dir, "args")
+			t.Setenv("READY_ARGS", argsFile)
+			t.Setenv("READY_EXIT", tc.exit)
+			script := "#!/bin/sh\nprintf '%s\\n' \"$@\" >> \"$READY_ARGS\"\nprintf '{\"data\":{\"id\":\"ses_target\"}}\\n'\nexit \"$READY_EXIT\"\n"
+			if err := os.WriteFile(launcher, []byte(script), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			i := NewInstanceWithGroupAndTool("ready", dir, "", "opencode")
+			i.OpenCodeSessionID = "ses_target"
+			if err := i.OpenCodeIntakeReady(context.Background()); (err != nil) != tc.wantErr {
+				t.Fatalf("error = %v", err)
+			}
+			data, err := os.ReadFile(argsFile)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got := strings.Fields(string(data)); strings.Join(got, " ") != "api session.get --param sessionID=ses_target" {
+				t.Fatalf("args = %q", got)
+			}
+		})
+	}
+}
+
+// TestOpenCodeIntakeReadyRequiresIdentity reports not ready before exec while the id is unknown.
+func TestOpenCodeIntakeReadyRequiresIdentity(t *testing.T) {
+	for _, id := range []string{"", "other", "ses_target\nother"} {
+		i := &Instance{Tool: "opencode", Command: "/nonexistent/opencode2", OpenCodeSessionID: id}
+		if err := i.OpenCodeIntakeReady(context.Background()); err == nil || !strings.Contains(err.Error(), "identity") {
+			t.Fatalf("identity %q: %v", id, err)
+		}
+	}
+	for _, i := range []*Instance{nil, {Tool: "shell"}} {
+		if err := i.OpenCodeIntakeReady(context.Background()); err == nil {
+			t.Fatal("non-OpenCode session reported ready")
+		}
+	}
+}
