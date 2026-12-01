@@ -82,11 +82,11 @@ type MessageRow struct {
 // InsertContext records a context id agent-deck issued. A repeated insert
 // of the same id is a no-op.
 func (s *StateDB) InsertContext(id string, at time.Time) error {
-	err := withBusyRetry(func() error {
-		_, err := s.db.Exec(`INSERT OR IGNORE INTO contexts (id, created_at) VALUES (?, ?)`, id, at.UnixMilli())
-		return err
-	})
-	if err != nil {
+	return withBusyRetry(func() error { return insertContext(s.db, id, at) })
+}
+
+func insertContext(e execer, id string, at time.Time) error {
+	if _, err := e.Exec(`INSERT OR IGNORE INTO contexts (id, created_at) VALUES (?, ?)`, id, at.UnixMilli()); err != nil {
 		return fmt.Errorf("statedb: insert context %s: %w", id, err)
 	}
 	return nil
@@ -108,23 +108,64 @@ func (s *StateDB) ContextExists(id string) (bool, error) {
 // InsertMessage stores m. A repeated insert of the same id is a no-op, so a
 // busy retry never duplicates a message.
 func (s *StateDB) InsertMessage(m *MessageRow) error {
-	// OR IGNORE skips CHECK violations silently, so the role is checked here.
+	if err := checkMessageRole(m); err != nil {
+		return err
+	}
+	return withBusyRetry(func() error { return insertMessage(s.db, m) })
+}
+
+// InsertMessageWithTask stores m, the context it names and t in one
+// transaction, so a crash never leaves a task without its message. A nil t
+// stores the message alone, as a plain send does.
+func (s *StateDB) InsertMessageWithTask(m *MessageRow, t *TaskRow) error {
+	if err := checkMessageRole(m); err != nil {
+		return err
+	}
+	return withBusyRetry(func() error {
+		tx, err := s.db.Begin()
+		if err != nil {
+			return fmt.Errorf("statedb: begin insert of message %s: %w", m.ID, err)
+		}
+		defer func() { _ = tx.Rollback() }()
+		if m.ContextID != "" {
+			if err := insertContext(tx, m.ContextID, m.CreatedAt); err != nil {
+				return err
+			}
+		}
+		if err := insertMessage(tx, m); err != nil {
+			return err
+		}
+		if t != nil {
+			if err := insertTask(tx, t); err != nil {
+				return err
+			}
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("statedb: commit insert of message %s: %w", m.ID, err)
+		}
+		return nil
+	})
+}
+
+// OR IGNORE skips CHECK violations silently, so the role is checked here.
+func checkMessageRole(m *MessageRow) error {
 	if m.Role != MessageRoleUser && m.Role != MessageRoleAgent {
 		return fmt.Errorf("statedb: insert message %s: invalid role %q", m.ID, m.Role)
 	}
+	return nil
+}
+
+func insertMessage(e execer, m *MessageRow) error {
 	ext := m.ExtJSON
 	if len(ext) == 0 {
 		ext = []byte("{}")
 	}
-	err := withBusyRetry(func() error {
-		_, err := s.db.Exec(`
-			INSERT OR IGNORE INTO messages
-				(id, kind, role, from_session, to_session, task_id, context_id, text, ext_json, receipt, receipt_detail, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, m.ID, m.Kind, m.Role, m.FromSession, m.ToSession, m.TaskID, m.ContextID, m.Text, string(ext),
-			m.Receipt, m.ReceiptDetail, m.CreatedAt.UnixMilli(), m.UpdatedAt.UnixMilli())
-		return err
-	})
+	_, err := e.Exec(`
+		INSERT OR IGNORE INTO messages
+			(id, kind, role, from_session, to_session, task_id, context_id, text, ext_json, receipt, receipt_detail, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, m.ID, m.Kind, m.Role, m.FromSession, m.ToSession, m.TaskID, m.ContextID, m.Text, string(ext),
+		m.Receipt, m.ReceiptDetail, m.CreatedAt.UnixMilli(), m.UpdatedAt.UnixMilli())
 	if err != nil {
 		return fmt.Errorf("statedb: insert message %s: %w", m.ID, err)
 	}

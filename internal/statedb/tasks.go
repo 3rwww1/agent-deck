@@ -95,38 +95,119 @@ type TaskRow struct {
 
 // InsertTask stores t. A repeated insert of the same id is a no-op.
 func (s *StateDB) InsertTask(t *TaskRow) error {
-	err := withBusyRetry(func() error {
-		_, err := s.db.Exec(`
-			INSERT OR IGNORE INTO tasks
-				(id, context_id, state, state_seq, state_reason, created_by_message_id, agent_session, client_session, eta, eta_notified_at, created_at, updated_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, t.ID, t.ContextID, t.State, t.StateSeq, t.StateReason, t.CreatedByMessageID, t.AgentSession, t.ClientSession,
-			nullableMillis(t.ETA), nullableMillis(t.ETANotifiedAt), t.CreatedAt.UnixMilli(), t.UpdatedAt.UnixMilli())
-		return err
-	})
+	return withBusyRetry(func() error { return insertTask(s.db, t) })
+}
+
+func insertTask(e execer, t *TaskRow) error {
+	_, err := e.Exec(`
+		INSERT OR IGNORE INTO tasks
+			(id, context_id, state, state_seq, state_reason, created_by_message_id, agent_session, client_session, eta, eta_notified_at, created_at, updated_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, t.ID, t.ContextID, t.State, t.StateSeq, t.StateReason, t.CreatedByMessageID, t.AgentSession, t.ClientSession,
+		nullableMillis(t.ETA), nullableMillis(t.ETANotifiedAt), t.CreatedAt.UnixMilli(), t.UpdatedAt.UnixMilli())
 	if err != nil {
 		return fmt.Errorf("statedb: insert task %s: %w", t.ID, err)
 	}
 	return nil
 }
 
-// UpdateTaskState sets the task's state and reason only while its state_seq
-// is still seenSeq, and returns the new state_seq. Of two writers that read
-// the same seq, one gets true; a missing task also gets false. Which moves
-// are allowed is the caller's rule, not the store's.
-func (s *StateDB) UpdateTaskState(id string, seenSeq int64, state, reason string, at time.Time) (int64, bool, error) {
+// DeliveryLease is how long a new notification or push delivery waits
+// before a retry pass may take it, so the first attempt stays with the
+// command that changed the state.
+const DeliveryLease = 30 * time.Second
+
+// TaskNotice is one notification a state change owes Recipient, with the
+// notification message every retry resends.
+type TaskNotice struct {
+	Recipient string
+	Message   MessageRow
+}
+
+// TaskTransition is one state change and the outbox rows it owes. Push
+// gives every push target of the task a delivery row, with ids from NewID.
+type TaskTransition struct {
+	TaskID  string
+	SeenSeq int64
+	State   string
+	Reason  string
+	At      time.Time
+	Notices []TaskNotice
+	Push    bool
+	NewID   func() string
+}
+
+// ApplyTaskTransition sets the task's state and reason only while its
+// state_seq is still tr.SeenSeq, and writes the notifications, their
+// messages and the push deliveries in the same transaction. It returns the
+// new state_seq. Of two writers that read the same seq, one gets true; a
+// missing task also gets false, and a false writes nothing. Which moves are
+// allowed is the caller's rule, not the store's.
+func (s *StateDB) ApplyTaskTransition(tr *TaskTransition) (int64, bool, error) {
 	var seq int64
+	var applied bool
 	err := withBusyRetry(func() error {
-		return s.db.QueryRow(`
-			UPDATE tasks SET state = ?, state_reason = ?, state_seq = state_seq + 1, updated_at = ?
-			WHERE id = ? AND state_seq = ? RETURNING state_seq
-		`, state, reason, at.UnixMilli(), id, seenSeq).Scan(&seq)
+		var err error
+		seq, applied, err = s.applyTaskTransition(tr)
+		return err
 	})
+	if err != nil {
+		return 0, false, fmt.Errorf("statedb: apply transition of task %s to %s: %w", tr.TaskID, tr.State, err)
+	}
+	return seq, applied, nil
+}
+
+func (s *StateDB) applyTaskTransition(tr *TaskTransition) (int64, bool, error) {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return 0, false, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var seq int64
+	err = tx.QueryRow(`
+		UPDATE tasks SET state = ?, state_reason = ?, state_seq = state_seq + 1, updated_at = ?
+		WHERE id = ? AND state_seq = ? RETURNING state_seq
+	`, tr.State, tr.Reason, tr.At.UnixMilli(), tr.TaskID, tr.SeenSeq).Scan(&seq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}
 	if err != nil {
-		return 0, false, fmt.Errorf("statedb: update state of task %s: %w", id, err)
+		return 0, false, err
+	}
+	lease := tr.At.Add(DeliveryLease)
+	notified := map[string]bool{}
+	for i := range tr.Notices {
+		n := &tr.Notices[i]
+		// One row per (task, recipient, seq), so a self-session cancel keeps the first notice only.
+		if notified[n.Recipient] {
+			continue
+		}
+		notified[n.Recipient] = true
+		if err := insertMessage(tx, &n.Message); err != nil {
+			return 0, false, err
+		}
+		if err := insertTaskNotification(tx, &TaskNotificationRow{
+			TaskID: tr.TaskID, RecipientSession: n.Recipient, StateSeq: seq, MessageID: n.Message.ID,
+			TaskState: tr.State, Status: NotificationPending, NextAttemptAt: lease, CreatedAt: tr.At,
+		}); err != nil {
+			return 0, false, err
+		}
+	}
+	if tr.Push {
+		targets, err := listPushTargetIDs(tx, tr.TaskID)
+		if err != nil {
+			return 0, false, err
+		}
+		for _, target := range targets {
+			if _, err := insertPushDelivery(tx, &PushDeliveryRow{
+				ID: tr.NewID(), PushTargetID: target, StateSeq: seq, TaskState: tr.State,
+				Status: DeliveryPending, FirstAttemptAt: tr.At, NextAttemptAt: lease,
+			}); err != nil {
+				return 0, false, err
+			}
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, false, err
 	}
 	return seq, true, nil
 }
@@ -230,13 +311,14 @@ type TaskNotificationRow struct {
 // InsertTaskNotification holds n. The key is (task, recipient, state_seq),
 // so a repeated insert, a delivered row included, changes nothing.
 func (s *StateDB) InsertTaskNotification(n *TaskNotificationRow) error {
-	err := withBusyRetry(func() error {
-		_, err := s.db.Exec(`
-			INSERT OR IGNORE INTO task_notifications (task_id, recipient_session, state_seq, message_id, task_state, status, attempts, next_attempt_at, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-		`, n.TaskID, n.RecipientSession, n.StateSeq, n.MessageID, n.TaskState, n.Status, n.Attempts, nullableMillis(n.NextAttemptAt), n.CreatedAt.UnixMilli())
-		return err
-	})
+	return withBusyRetry(func() error { return insertTaskNotification(s.db, n) })
+}
+
+func insertTaskNotification(e execer, n *TaskNotificationRow) error {
+	_, err := e.Exec(`
+		INSERT OR IGNORE INTO task_notifications (task_id, recipient_session, state_seq, message_id, task_state, status, attempts, next_attempt_at, created_at)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+	`, n.TaskID, n.RecipientSession, n.StateSeq, n.MessageID, n.TaskState, n.Status, n.Attempts, nullableMillis(n.NextAttemptAt), n.CreatedAt.UnixMilli())
 	if err != nil {
 		return fmt.Errorf("statedb: insert notification of task %s for %s: %w", n.TaskID, n.RecipientSession, err)
 	}
