@@ -402,3 +402,26 @@ func TestTaskNotifications_RetryKeepsTheFirstMessageID(t *testing.T) {
 		t.Fatalf("pending = %+v, %v; want one row with message 01MSG-A", got, err)
 	}
 }
+
+// A push that lands after its row was abandoned must not reopen it as delivered.
+func TestTaskNotifications_MarkDeliveredClosesOnlyAPendingRow(t *testing.T) {
+	db := newTestDB(t)
+	at := time.UnixMilli(1_780_000_000_000)
+	n := &TaskNotificationRow{TaskID: "t-1", RecipientSession: "client", StateSeq: 1, TaskState: "completed", Status: NotificationPending, CreatedAt: at}
+	if err := db.InsertTaskNotification(n); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.db.Exec(`UPDATE task_notifications SET status = ? WHERE task_id = ?`, NotificationAbandoned, "t-1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.MarkTaskNotificationDelivered("t-1", "client", 1); err != nil {
+		t.Fatalf("MarkTaskNotificationDelivered: %v", err)
+	}
+	var status string
+	if err := db.db.QueryRow(`SELECT status FROM task_notifications WHERE task_id = ?`, "t-1").Scan(&status); err != nil {
+		t.Fatal(err)
+	}
+	if status != NotificationAbandoned {
+		t.Fatalf("status = %q, want %q", status, NotificationAbandoned)
+	}
+}

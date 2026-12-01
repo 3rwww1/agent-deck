@@ -17,6 +17,7 @@ func seqIDs(prefix string) (func() string, *int) {
 
 func seedTransitionTask(t *testing.T, db *StateDB, client, agent string, at time.Time, targets ...string) {
 	t.Helper()
+	saveSessions(t, db, client, agent)
 	if err := db.InsertTask(&TaskRow{ID: "t-1", State: "working", StateSeq: 2, AgentSession: agent, ClientSession: client, CreatedAt: at, UpdatedAt: at}); err != nil {
 		t.Fatal(err)
 	}
@@ -30,6 +31,21 @@ func seedTransitionTask(t *testing.T, db *StateDB, client, agent string, at time
 	}
 	if ok, err := db.AddPushTarget(&PushTargetRow{ID: "p-other", TaskID: "t-other", ArgvJSON: []byte(`["/bin/push"]`), CreatedAt: at}, 1); err != nil || !ok {
 		t.Fatalf("AddPushTarget p-other = %v, %v", ok, err)
+	}
+}
+
+func saveSessions(t *testing.T, db *StateDB, ids ...string) {
+	t.Helper()
+	seen := map[string]bool{}
+	var rows []*InstanceRow
+	for _, id := range ids {
+		if id != "" && !seen[id] {
+			seen[id] = true
+			rows = append(rows, ackRow(id))
+		}
+	}
+	if err := db.SaveInstances(rows); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -140,6 +156,42 @@ func TestApplyTaskTransition_SelfSessionCancelWritesOneRow(t *testing.T) {
 	}
 	if _, err := db.GetMessage("m-agent"); err == nil {
 		t.Fatal("the second notice to the same session stored a message no row points at")
+	}
+}
+
+func TestApplyTaskTransition_SkipsANoticeToADeletedSession(t *testing.T) {
+	db := newTestDB(t)
+	at := time.UnixMilli(1_780_000_000_000)
+	seedTransitionTask(t, db, "", "agent", at)
+	if _, ok, err := db.ApplyTaskTransition(&TaskTransition{
+		TaskID: "t-1", SeenSeq: 2, State: "completed", At: at,
+		Notices: []TaskNotice{notice("gone", "m-gone", at)},
+	}); err != nil || !ok {
+		t.Fatalf("ApplyTaskTransition = %v, %v", ok, err)
+	}
+	if pending, err := db.ListPendingTaskNotifications("gone"); err != nil || len(pending) != 0 {
+		t.Fatalf("pending = %+v, %v; want no row for a deleted session", pending, err)
+	}
+	if _, err := db.GetMessage("m-gone"); err == nil {
+		t.Fatal("stored a notice for a deleted session")
+	}
+}
+
+func TestApplyTaskTransition_KeepsANoticeInTheDeleteUndoWindow(t *testing.T) {
+	db := newTestDB(t)
+	at := time.UnixMilli(1_780_000_000_000)
+	seedTransitionTask(t, db, "", "agent", at)
+	if err := db.SetMeta(PendingDeleteSweepMetaPrefix+"undoable", "owner"); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := db.ApplyTaskTransition(&TaskTransition{
+		TaskID: "t-1", SeenSeq: 2, State: "completed", At: at,
+		Notices: []TaskNotice{notice("undoable", "m-undo", at)},
+	}); err != nil || !ok {
+		t.Fatalf("ApplyTaskTransition = %v, %v", ok, err)
+	}
+	if pending, err := db.ListPendingTaskNotifications("undoable"); err != nil || len(pending) != 1 {
+		t.Fatalf("pending = %+v, %v; want the row kept while the delete can be undone", pending, err)
 	}
 }
 
