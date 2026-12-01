@@ -114,7 +114,17 @@ type PushDeliveryRow struct {
 // EnsurePushDelivery stores d unless the target already has a delivery for
 // d.StateSeq, and reports whether it stored a new row.
 func (s *StateDB) EnsurePushDelivery(d *PushDeliveryRow) (bool, error) {
-	created, err := s.execAffected(`
+	var created bool
+	err := withBusyRetry(func() error {
+		var err error
+		created, err = insertPushDelivery(s.db, d)
+		return err
+	})
+	return created, err
+}
+
+func insertPushDelivery(e execer, d *PushDeliveryRow) (bool, error) {
+	res, err := e.Exec(`
 		INSERT OR IGNORE INTO push_deliveries
 			(id, push_target_id, state_seq, task_state, status, attempts, first_attempt_at, next_attempt_at, last_error)
 		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
@@ -123,7 +133,32 @@ func (s *StateDB) EnsurePushDelivery(d *PushDeliveryRow) (bool, error) {
 	if err != nil {
 		return false, fmt.Errorf("statedb: insert push delivery %s: %w", d.ID, err)
 	}
-	return created, nil
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("statedb: count push delivery %s: %w", d.ID, err)
+	}
+	return n > 0, nil
+}
+
+// Reads every row first: the inserts that follow share the transaction's one connection.
+func listPushTargetIDs(tx *sql.Tx, taskID string) ([]string, error) {
+	rows, err := tx.Query(`SELECT id FROM push_targets WHERE task_id = ? ORDER BY id`, taskID)
+	if err != nil {
+		return nil, fmt.Errorf("statedb: list push targets of task %s: %w", taskID, err)
+	}
+	defer rows.Close()
+	var ids []string
+	for rows.Next() {
+		var id string
+		if err := rows.Scan(&id); err != nil {
+			return nil, fmt.Errorf("statedb: scan push target of task %s: %w", taskID, err)
+		}
+		ids = append(ids, id)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("statedb: list push targets of task %s: %w", taskID, err)
+	}
+	return ids, nil
 }
 
 // ClaimPushDelivery takes the next attempt of delivery id before it runs:

@@ -26,12 +26,12 @@ func TestTasks_InsertReadAndUpdateState(t *testing.T) {
 		t.Fatalf("InsertTask: %v", err)
 	}
 	later := at.Add(time.Minute)
-	seq, ok, err := db.UpdateTaskState("t-1", 0, "failed", "agent session deleted", later)
+	seq, ok, err := db.ApplyTaskTransition(&TaskTransition{TaskID: "t-1", SeenSeq: 0, State: "failed", Reason: "agent session deleted", At: later})
 	if err != nil || !ok {
-		t.Fatalf("UpdateTaskState = %v, %v; want true, nil", ok, err)
+		t.Fatalf("ApplyTaskTransition = %v, %v; want true, nil", ok, err)
 	}
 	if seq != 1 {
-		t.Fatalf("UpdateTaskState seq = %d, want 1", seq)
+		t.Fatalf("ApplyTaskTransition seq = %d, want 1", seq)
 	}
 	got, err := db.GetTask("t-1")
 	if err != nil {
@@ -54,22 +54,22 @@ func TestTasks_StateSeqGrowsOnEveryChange(t *testing.T) {
 	var seqs []int64
 	var seen int64
 	for _, state := range []string{"working", "input_required", "working", "input_required"} {
-		seq, ok, err := db.UpdateTaskState("t-1", seen, state, "", at)
+		seq, ok, err := db.ApplyTaskTransition(&TaskTransition{TaskID: "t-1", SeenSeq: seen, State: state, At: at})
 		if err != nil || !ok {
-			t.Fatalf("UpdateTaskState %s = %v, %v", state, ok, err)
+			t.Fatalf("ApplyTaskTransition %s = %v, %v", state, ok, err)
 		}
 		seqs, seen = append(seqs, seq), seq
 	}
 	if want := []int64{1, 2, 3, 4}; !reflect.DeepEqual(seqs, want) {
 		t.Fatalf("state seqs = %v, want %v", seqs, want)
 	}
-	if _, ok, err := db.UpdateTaskState("t-missing", 0, "working", "", at); err != nil || ok {
-		t.Fatalf("UpdateTaskState on a missing task = %v, %v; want false, nil", ok, err)
+	if _, ok, err := db.ApplyTaskTransition(&TaskTransition{TaskID: "t-missing", State: "working", At: at}); err != nil || ok {
+		t.Fatalf("ApplyTaskTransition on a missing task = %v, %v; want false, nil", ok, err)
 	}
 }
 
 // Two terminal reports that read the same state: only the first may apply.
-func TestTasks_UpdateStateIsCompareAndSet(t *testing.T) {
+func TestTasks_TransitionIsCompareAndSet(t *testing.T) {
 	db := newTestDB(t)
 	at := time.UnixMilli(1_780_000_000_000)
 	if err := db.InsertTask(&TaskRow{ID: "t-1", State: "working", StateSeq: 2, AgentSession: "agent", CreatedAt: at, UpdatedAt: at}); err != nil {
@@ -77,9 +77,9 @@ func TestTasks_UpdateStateIsCompareAndSet(t *testing.T) {
 	}
 	applied := 0
 	for _, state := range []string{"completed", "failed"} {
-		_, ok, err := db.UpdateTaskState("t-1", 2, state, "", at)
+		_, ok, err := db.ApplyTaskTransition(&TaskTransition{TaskID: "t-1", SeenSeq: 2, State: state, At: at})
 		if err != nil {
-			t.Fatalf("UpdateTaskState %s: %v", state, err)
+			t.Fatalf("ApplyTaskTransition %s: %v", state, err)
 		}
 		if ok {
 			applied++
