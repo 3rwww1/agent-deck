@@ -57,10 +57,11 @@ const taskNotificationsSchema = `
 `
 
 // Notification statuses: pending until a push or a catch-up list reaches the
-// client session, then delivered.
+// client session, then delivered, or abandoned once no push or list may carry it.
 const (
 	NotificationPending   = "pending"
 	NotificationDelivered = "delivered"
+	NotificationAbandoned = "abandoned"
 )
 
 func migrateTasks(e execer) error {
@@ -235,6 +236,13 @@ func (s *StateDB) applyTaskTransition(tr *TaskTransition) (int64, bool, error) {
 	notified := map[string]bool{}
 	for i := range tr.Notices {
 		n := &tr.Notices[i]
+		present, err := recipientPresent(tx, n.Recipient)
+		if err != nil {
+			return 0, false, err
+		}
+		if !present {
+			continue
+		}
 		// One row per (task, recipient, seq), so a self-session cancel keeps the first notice only.
 		if notified[n.Recipient] {
 			continue
@@ -268,6 +276,14 @@ func (s *StateDB) applyTaskTransition(tr *TaskTransition) (int64, bool, error) {
 		return 0, false, err
 	}
 	return seq, true, nil
+}
+
+// recipientPresent keeps a session whose delete can still be undone, so an undo loses no notice.
+func recipientPresent(tx *sql.Tx, id string) (bool, error) {
+	var present bool
+	err := tx.QueryRow(`SELECT EXISTS (SELECT 1 FROM instances WHERE id = ?) OR EXISTS (SELECT 1 FROM metadata WHERE key = ?)`,
+		id, PendingDeleteSweepMetaPrefix+id).Scan(&present)
+	return present, err
 }
 
 // GetTask returns the task id, or an error wrapping sql.ErrNoRows.
@@ -462,13 +478,15 @@ func (s *StateDB) ClaimTaskNotification(taskID, recipient string, stateSeq int64
 	return ok, nil
 }
 
-// MarkTaskNotificationDelivered closes one notification once its push is
-// accepted. Closing a delivered row again is a no-op.
+// PendingDeleteSweepMetaPrefix keys the metadata row of a delete that can still be undone.
+const PendingDeleteSweepMetaPrefix = "pending_delete_sweep:"
+
+// MarkTaskNotificationDelivered closes a pending notification once its push is accepted.
 func (s *StateDB) MarkTaskNotificationDelivered(taskID, recipient string, stateSeq int64) error {
 	if _, err := s.execAffected(`
 		UPDATE task_notifications SET status = ?
-		WHERE task_id = ? AND recipient_session = ? AND state_seq = ?
-	`, NotificationDelivered, taskID, recipient, stateSeq); err != nil {
+		WHERE task_id = ? AND recipient_session = ? AND state_seq = ? AND status = ?
+	`, NotificationDelivered, taskID, recipient, stateSeq, NotificationPending); err != nil {
 		return fmt.Errorf("statedb: mark notification of task %s for %s delivered: %w", taskID, recipient, err)
 	}
 	return nil
