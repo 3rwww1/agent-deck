@@ -2,6 +2,7 @@ package statedb
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"time"
 )
@@ -109,20 +110,25 @@ func (s *StateDB) InsertTask(t *TaskRow) error {
 	return nil
 }
 
-// UpdateTaskState sets the task's state and reason and returns the new
-// state_seq. Which moves are allowed is the caller's rule, not the store's.
-func (s *StateDB) UpdateTaskState(id, state, reason string, at time.Time) (int64, error) {
+// UpdateTaskState sets the task's state and reason only while its state_seq
+// is still seenSeq, and returns the new state_seq. Of two writers that read
+// the same seq, one gets true; a missing task also gets false. Which moves
+// are allowed is the caller's rule, not the store's.
+func (s *StateDB) UpdateTaskState(id string, seenSeq int64, state, reason string, at time.Time) (int64, bool, error) {
 	var seq int64
 	err := withBusyRetry(func() error {
 		return s.db.QueryRow(`
 			UPDATE tasks SET state = ?, state_reason = ?, state_seq = state_seq + 1, updated_at = ?
-			WHERE id = ? RETURNING state_seq
-		`, state, reason, at.UnixMilli(), id).Scan(&seq)
+			WHERE id = ? AND state_seq = ? RETURNING state_seq
+		`, state, reason, at.UnixMilli(), id, seenSeq).Scan(&seq)
 	})
-	if err != nil {
-		return 0, fmt.Errorf("statedb: update state of task %s: %w", id, err)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, false, nil
 	}
-	return seq, nil
+	if err != nil {
+		return 0, false, fmt.Errorf("statedb: update state of task %s: %w", id, err)
+	}
+	return seq, true, nil
 }
 
 // GetTask returns the task id, or an error wrapping sql.ErrNoRows.
@@ -313,16 +319,6 @@ func (s *StateDB) MarkTaskNotificationDelivered(taskID, recipient string, stateS
 		WHERE task_id = ? AND recipient_session = ? AND state_seq = ?
 	`, NotificationDelivered, taskID, recipient, stateSeq); err != nil {
 		return fmt.Errorf("statedb: mark notification of task %s for %s delivered: %w", taskID, recipient, err)
-	}
-	return nil
-}
-
-// MarkTaskNotificationsDelivered closes every pending notification of
-// recipient once its catch-up list is sent.
-func (s *StateDB) MarkTaskNotificationsDelivered(recipient string) error {
-	if _, err := s.execAffected(`UPDATE task_notifications SET status = ? WHERE recipient_session = ? AND status = ?`,
-		NotificationDelivered, recipient, NotificationPending); err != nil {
-		return fmt.Errorf("statedb: mark notifications delivered for %s: %w", recipient, err)
 	}
 	return nil
 }
