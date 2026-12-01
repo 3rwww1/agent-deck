@@ -26,9 +26,9 @@ func TestTasks_InsertReadAndUpdateState(t *testing.T) {
 		t.Fatalf("InsertTask: %v", err)
 	}
 	later := at.Add(time.Minute)
-	seq, err := db.UpdateTaskState("t-1", "failed", "agent session deleted", later)
-	if err != nil {
-		t.Fatalf("UpdateTaskState: %v", err)
+	seq, ok, err := db.UpdateTaskState("t-1", 0, "failed", "agent session deleted", later)
+	if err != nil || !ok {
+		t.Fatalf("UpdateTaskState = %v, %v; want true, nil", ok, err)
 	}
 	if seq != 1 {
 		t.Fatalf("UpdateTaskState seq = %d, want 1", seq)
@@ -52,18 +52,45 @@ func TestTasks_StateSeqGrowsOnEveryChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	var seqs []int64
+	var seen int64
 	for _, state := range []string{"working", "input_required", "working", "input_required"} {
-		seq, err := db.UpdateTaskState("t-1", state, "", at)
-		if err != nil {
-			t.Fatalf("UpdateTaskState %s: %v", state, err)
+		seq, ok, err := db.UpdateTaskState("t-1", seen, state, "", at)
+		if err != nil || !ok {
+			t.Fatalf("UpdateTaskState %s = %v, %v", state, ok, err)
 		}
-		seqs = append(seqs, seq)
+		seqs, seen = append(seqs, seq), seq
 	}
 	if want := []int64{1, 2, 3, 4}; !reflect.DeepEqual(seqs, want) {
 		t.Fatalf("state seqs = %v, want %v", seqs, want)
 	}
-	if _, err := db.UpdateTaskState("t-missing", "working", "", at); err == nil {
-		t.Fatal("UpdateTaskState on a missing task returned no error")
+	if _, ok, err := db.UpdateTaskState("t-missing", 0, "working", "", at); err != nil || ok {
+		t.Fatalf("UpdateTaskState on a missing task = %v, %v; want false, nil", ok, err)
+	}
+}
+
+// Two terminal reports that read the same state: only the first may apply.
+func TestTasks_UpdateStateIsCompareAndSet(t *testing.T) {
+	db := newTestDB(t)
+	at := time.UnixMilli(1_780_000_000_000)
+	if err := db.InsertTask(&TaskRow{ID: "t-1", State: "working", StateSeq: 2, AgentSession: "agent", CreatedAt: at, UpdatedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	applied := 0
+	for _, state := range []string{"completed", "failed"} {
+		_, ok, err := db.UpdateTaskState("t-1", 2, state, "", at)
+		if err != nil {
+			t.Fatalf("UpdateTaskState %s: %v", state, err)
+		}
+		if ok {
+			applied++
+		}
+	}
+	if applied != 1 {
+		t.Fatalf("updates applied on one read = %d, want 1", applied)
+	}
+	got, err := db.GetTask("t-1")
+	if err != nil || got.State != "completed" || got.StateSeq != 3 {
+		t.Fatalf("task = %+v, %v; want completed at seq 3", got, err)
 	}
 }
 
@@ -118,8 +145,8 @@ func TestTaskNotifications_RepeatedInsertIsANoOp(t *testing.T) {
 	if len(got) != 1 || !reflect.DeepEqual(got[0], *n) {
 		t.Fatalf("pending = %+v, want one %+v", got, *n)
 	}
-	if err := db.MarkTaskNotificationsDelivered("client"); err != nil {
-		t.Fatalf("MarkTaskNotificationsDelivered: %v", err)
+	if err := db.MarkTaskNotificationDelivered("t-1", "client", 3); err != nil {
+		t.Fatalf("MarkTaskNotificationDelivered: %v", err)
 	}
 	if got, err := db.ListPendingTaskNotifications("client"); err != nil || len(got) != 0 {
 		t.Fatalf("pending after delivered = %+v, %v", got, err)
