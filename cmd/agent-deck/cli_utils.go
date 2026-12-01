@@ -785,7 +785,15 @@ const (
 	ErrCodeConsentRequired = "CONSENT_REQUIRED"
 	// ErrCodeBudgetExceeded: a [costs.budgets] limit that applies to the
 	// target is spent, so the send or wake was refused before typing.
-	ErrCodeBudgetExceeded = "BUDGET_EXCEEDED"
+	ErrCodeBudgetExceeded     = "BUDGET_EXCEEDED"
+	ErrCodeInvalidInput       = "INVALID_INPUT"
+	ErrCodeMessageTooLarge    = "MESSAGE_TOO_LARGE"
+	ErrCodeNotAnAgentSession  = "NOT_AN_AGENT_SESSION"
+	ErrCodeSessionStopped     = "SESSION_STOPPED"
+	ErrCodeCoreDaemonRequired = "CORE_DAEMON_REQUIRED"
+	ErrCodeTaskTerminal       = "TASK_TERMINAL"
+	ErrCodeContextUnknown     = "CONTEXT_UNKNOWN"
+	ErrCodeIntakeFailed       = "INTAKE_FAILED"
 )
 
 // ResolveSession finds the session an <id|title> argument names: by id, title

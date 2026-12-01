@@ -657,6 +657,20 @@ func (s *StateDB) Migrate() error {
 		return err
 	}
 
+	// Session messaging: additive tables, SchemaVersion unchanged.
+	if err := migrateMessages(tx); err != nil {
+		return err
+	}
+	if err := migrateTasks(tx); err != nil {
+		return err
+	}
+	if err := migratePush(tx); err != nil {
+		return err
+	}
+	if err := migrateSentinel(tx); err != nil {
+		return err
+	}
+
 	if _, err := tx.Exec(claudeStatuslineSchema); err != nil {
 		return fmt.Errorf("statedb: create Claude statusline cache: %w", err)
 	}
