@@ -7,6 +7,8 @@ import (
 	"strings"
 	"syscall"
 	"time"
+
+	"github.com/asheshgoplani/agent-deck/internal/statedb"
 )
 
 // Pending delete sweeps: the deferred half of CleanupRemovedSession.
@@ -25,7 +27,7 @@ import (
 // remote and talkback ids that no local storage lists, so "absent from this
 // profile's storage" alone is not proof that a record is an orphan.
 
-const pendingDeleteSweepPrefix = "pending_delete_sweep:"
+const pendingDeleteSweepPrefix = statedb.PendingDeleteSweepMetaPrefix
 
 // pendingSweepProcessStart tells this process image apart from an earlier
 // one with the same pid (an exec restart keeps the pid).
