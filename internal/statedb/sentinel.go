@@ -87,7 +87,7 @@ func (s *StateDB) ListPendingSentinelScans() ([]SentinelScanRow, error) {
 }
 
 // MarkSentinelScanDone moves a pending scan to done and reports whether this
-// call moved it, so only one of two racing drains applies its result.
+// call moved it. A drain calls it only after applying the scan's result.
 func (s *StateDB) MarkSentinelScanDone(sessionID, transcriptPath string, offset int64, at time.Time) (bool, error) {
 	changed, err := s.execAffected(`
 		UPDATE sentinel_scans SET status = ?, updated_at = ?
