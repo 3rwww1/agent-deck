@@ -171,40 +171,76 @@ func TestTaskNotifications_NewRowHasNoAttempts(t *testing.T) {
 	}
 }
 
-func TestTaskNotifications_RecordAttemptSchedulesRetry(t *testing.T) {
+func TestTaskNotifications_ClaimIsCompareAndSet(t *testing.T) {
 	db := newTestDB(t)
 	at := time.UnixMilli(1_780_000_000_000)
+	lease := at.Add(30 * time.Second)
 	for _, n := range []TaskNotificationRow{
-		{TaskID: "t-1", RecipientSession: "client", StateSeq: 1, TaskState: "completed", Status: NotificationPending, CreatedAt: at},
+		{TaskID: "t-1", RecipientSession: "client", StateSeq: 1, TaskState: "completed", Status: NotificationPending, NextAttemptAt: lease, CreatedAt: at},
 		{TaskID: "t-2", RecipientSession: "client", StateSeq: 1, TaskState: "failed", Status: NotificationPending, CreatedAt: at},
 	} {
 		if err := db.InsertTaskNotification(&n); err != nil {
 			t.Fatal(err)
 		}
 	}
-	next := at.Add(30 * time.Second)
+	due, err := db.ListDueTaskNotifications(lease)
+	if err != nil || len(due) != 1 || due[0].TaskID != "t-1" {
+		t.Fatalf("due at the insert lease = %+v, %v; want t-1", due, err)
+	}
+	// Two drains read the same due row; only one may push it.
+	next := lease.Add(time.Minute)
+	claims := 0
 	for i := 0; i < 2; i++ {
-		if err := db.RecordTaskNotificationAttempt("t-1", "client", 1, next); err != nil {
-			t.Fatalf("RecordTaskNotificationAttempt #%d: %v", i+1, err)
+		ok, err := db.ClaimTaskNotification("t-1", "client", 1, due[0].Attempts, next)
+		if err != nil {
+			t.Fatalf("ClaimTaskNotification #%d: %v", i+1, err)
+		}
+		if ok {
+			claims++
 		}
 	}
-	if err := db.RecordTaskNotificationAttempt("t-1", "client", 9, next); err == nil {
-		t.Fatal("RecordTaskNotificationAttempt on a missing row returned no error")
+	if claims != 1 {
+		t.Fatalf("claims on one read = %d, want 1", claims)
+	}
+	if ok, err := db.ClaimTaskNotification("t-1", "client", 9, 0, next); err != nil || ok {
+		t.Fatalf("claim of a missing row = %v, %v; want false, nil", ok, err)
 	}
 	if due, err := db.ListDueTaskNotifications(next.Add(-time.Millisecond)); err != nil || len(due) != 0 {
-		t.Fatalf("due before next attempt = %+v, %v", due, err)
+		t.Fatalf("due before the next attempt = %+v, %v", due, err)
 	}
-	due, err := db.ListDueTaskNotifications(next)
-	if err != nil || len(due) != 1 {
-		t.Fatalf("due at next attempt = %+v, %v", due, err)
+	due, err = db.ListDueTaskNotifications(next)
+	if err != nil || len(due) != 1 || due[0].Attempts != 1 || !due[0].NextAttemptAt.Equal(next) {
+		t.Fatalf("due at the next attempt = %+v, %v; want t-1 with 1 attempt", due, err)
 	}
-	if due[0].TaskID != "t-1" || due[0].Attempts != 2 || !due[0].NextAttemptAt.Equal(next) {
-		t.Fatalf("due row = %+v, want t-1 with 2 attempts due at %v", due[0], next)
-	}
-	if err := db.MarkTaskNotificationsDelivered("client"); err != nil {
+	if err := db.MarkTaskNotificationDelivered("t-1", "client", 1); err != nil {
 		t.Fatal(err)
+	}
+	if ok, err := db.ClaimTaskNotification("t-1", "client", 1, 1, next); err != nil || ok {
+		t.Fatalf("claim of a delivered row = %v, %v; want false, nil", ok, err)
 	}
 	if due, err := db.ListDueTaskNotifications(next); err != nil || len(due) != 0 {
 		t.Fatalf("a delivered row is due: %+v, %v", due, err)
+	}
+	pending, err := db.ListPendingTaskNotifications("client")
+	if err != nil || len(pending) != 1 || pending[0].TaskID != "t-2" {
+		t.Fatalf("pending after one delivery = %+v, %v; want t-2 only", pending, err)
+	}
+}
+
+func TestTaskNotifications_RetryKeepsTheFirstMessageID(t *testing.T) {
+	db := newTestDB(t)
+	at := time.UnixMilli(1_780_000_000_000)
+	first := &TaskNotificationRow{TaskID: "t-1", RecipientSession: "client", StateSeq: 1, MessageID: "01MSG-A", TaskState: "completed", Status: NotificationPending, CreatedAt: at}
+	if err := db.InsertTaskNotification(first); err != nil {
+		t.Fatal(err)
+	}
+	repeat := *first
+	repeat.MessageID = "01MSG-B"
+	if err := db.InsertTaskNotification(&repeat); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.ListPendingTaskNotifications("client")
+	if err != nil || len(got) != 1 || got[0].MessageID != "01MSG-A" {
+		t.Fatalf("pending = %+v, %v; want one row with message 01MSG-A", got, err)
 	}
 }

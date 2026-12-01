@@ -126,20 +126,33 @@ func (s *StateDB) EnsurePushDelivery(d *PushDeliveryRow) (bool, error) {
 	return created, nil
 }
 
-// RecordPushAttempt counts one attempt of delivery id and sets its status,
-// next attempt time (zero for none) and last error.
-func (s *StateDB) RecordPushAttempt(id, status string, next time.Time, lastError string) error {
+// ClaimPushDelivery takes the next attempt of delivery id before it runs:
+// it counts the attempt and moves next_attempt_at to next, the lease, only
+// while the row is pending with seenAttempts attempts. Of two callers that
+// read the same row, one gets true.
+func (s *StateDB) ClaimPushDelivery(id string, seenAttempts int, next time.Time) (bool, error) {
 	ok, err := s.execAffected(`
-		UPDATE push_deliveries SET attempts = attempts + 1, status = ?, next_attempt_at = ?, last_error = ?
-		WHERE id = ?
-	`, status, nullableMillis(next), lastError, id)
+		UPDATE push_deliveries SET attempts = attempts + 1, next_attempt_at = ?
+		WHERE id = ? AND status = ? AND attempts = ?
+	`, nullableMillis(next), id, DeliveryPending, seenAttempts)
 	if err != nil {
-		return fmt.Errorf("statedb: record attempt of push delivery %s: %w", id, err)
+		return false, fmt.Errorf("statedb: claim push delivery %s: %w", id, err)
 	}
-	if !ok {
-		return fmt.Errorf("statedb: record attempt of push delivery %s: %w", id, sql.ErrNoRows)
+	return ok, nil
+}
+
+// RecordPushResult stores the outcome of the attempt that ClaimPushDelivery
+// counted as attempts. It reports false, storing nothing, once a later claim
+// has taken the row.
+func (s *StateDB) RecordPushResult(id string, attempts int, status string, next time.Time, lastError string) (bool, error) {
+	ok, err := s.execAffected(`
+		UPDATE push_deliveries SET status = ?, next_attempt_at = ?, last_error = ?
+		WHERE id = ? AND attempts = ?
+	`, status, nullableMillis(next), lastError, id, attempts)
+	if err != nil {
+		return false, fmt.Errorf("statedb: record result of push delivery %s: %w", id, err)
 	}
-	return nil
+	return ok, nil
 }
 
 // ListDuePushDeliveries returns the pending deliveries whose next attempt is
