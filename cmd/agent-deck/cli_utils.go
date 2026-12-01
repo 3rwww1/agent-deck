@@ -788,6 +788,7 @@ const (
 	ErrCodeBudgetExceeded     = "BUDGET_EXCEEDED"
 	ErrCodeInvalidInput       = "INVALID_INPUT"
 	ErrCodeMessageTooLarge    = "MESSAGE_TOO_LARGE"
+	ErrCodeArtifactsTooLarge  = "ARTIFACTS_TOO_LARGE"
 	ErrCodeNotAnAgentSession  = "NOT_AN_AGENT_SESSION"
 	ErrCodeSessionStopped     = "SESSION_STOPPED"
 	ErrCodeCoreDaemonRequired = "CORE_DAEMON_REQUIRED"
