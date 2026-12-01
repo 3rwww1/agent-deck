@@ -132,3 +132,21 @@ func TestOpenCodeIntakeReadyRequiresIdentity(t *testing.T) {
 		}
 	}
 }
+
+// A launcher child left holding stdout must not outlive the queue call.
+func TestQueueOpenCodePromptKillsALeftoverChild(t *testing.T) {
+	dir := t.TempDir()
+	launcher := filepath.Join(dir, "opencode2")
+	isolateOpenCodeConfig(t, launcher)
+	pidFile := filepath.Join(dir, "child.pid")
+	t.Setenv("QUEUE_CHILD_PID", pidFile)
+	script := "#!/bin/sh\nsleep 30 &\necho $! > \"$QUEUE_CHILD_PID\"\n" +
+		"printf '%s\\n' '{\"data\":{\"id\":\"msg_queued\",\"sessionID\":\"ses_target\",\"delivery\":\"queue\"}}'\n"
+	if err := os.WriteFile(launcher, []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	i := NewInstanceWithGroupAndTool("queue", dir, "", "opencode")
+	i.OpenCodeSessionID = "ses_target"
+	_ = i.QueueOpenCodePrompt(context.Background(), "message")
+	requirePidFileGone(t, pidFile)
+}
