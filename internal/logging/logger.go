@@ -14,20 +14,21 @@ import (
 
 // Component constants for structured logging.
 const (
-	CompStatus  = "status"
-	CompMCP     = "mcp"
-	CompNotif   = "notif"
-	CompPerf    = "perf"
-	CompUI      = "ui"
-	CompSession = "session"
-	CompStorage = "storage"
-	CompPool    = "pool"
-	CompHTTP    = "http"
-	CompWeb     = "web"
-	CompWatcher = "watcher"
-	CompUpdate  = "update"
-	CompRecall  = "recall"
-	CompAsk     = "ask"
+	CompStatus    = "status"
+	CompMCP       = "mcp"
+	CompNotif     = "notif"
+	CompPerf      = "perf"
+	CompUI        = "ui"
+	CompSession   = "session"
+	CompStorage   = "storage"
+	CompPool      = "pool"
+	CompHTTP      = "http"
+	CompWeb       = "web"
+	CompWatcher   = "watcher"
+	CompUpdate    = "update"
+	CompRecall    = "recall"
+	CompAsk       = "ask"
+	CompMessaging = "messaging"
 )
 
 // Config holds logging configuration.
