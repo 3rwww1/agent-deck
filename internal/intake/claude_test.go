@@ -89,6 +89,30 @@ func TestClaudeDeliver_BusyTargetIsRefusedBeforeResolving(t *testing.T) {
 	}
 }
 
+func TestClaudeDeliver_NoWriteOnceTheDeadlinePassesWhileResolving(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+	writes := 0
+	a := &claudeAdapter{
+		lockWait: time.Second,
+		resolve: func(*session.Instance) (send.ClaudeSocketTarget, error) {
+			<-ctx.Done()
+			return send.ClaudeSocketTarget{Pid: 42}, nil
+		},
+		write: func(send.ClaudeSocketTarget, string) (string, error) {
+			writes++
+			return "msg-1", nil
+		},
+	}
+	r, err := a.Deliver(ctx, &session.Instance{ID: "claude-slow", Tool: "claude"}, "hi")
+	if r.State != comms.ReceiptFailed || !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("Deliver = %+v, %v", r, err)
+	}
+	if writes != 0 {
+		t.Fatalf("wrote %d times after the deadline", writes)
+	}
+}
+
 func TestClaudeReady_IsAResolvableSocket(t *testing.T) {
 	refusal := &send.Unavailable{Reason: send.ReasonNoRecord}
 	for _, tc := range []struct {

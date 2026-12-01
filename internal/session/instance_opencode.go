@@ -974,7 +974,7 @@ func runOpenCodeServiceCallContext(ctx context.Context, binary, workDir, operati
 	if err != nil {
 		return nil, err
 	}
-	output, err := cmd.Output()
+	output, err := OutputInOwnGroup(cmd)
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {

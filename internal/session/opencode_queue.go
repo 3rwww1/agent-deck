@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os/exec"
 	"strings"
-	"time"
 )
 
 // QueueOpenCodePrompt admits one queued input through the selected launcher's
@@ -30,9 +29,8 @@ func (i *Instance) QueueOpenCodePrompt(ctx context.Context, text string) error {
 	}
 	cmd := exec.CommandContext(ctx, binary, "api", "session.prompt", "--param", "sessionID="+id, "--data", string(body))
 	cmd.Dir = project
-	cmd.WaitDelay = 500 * time.Millisecond
 	// Do not include stdout/stderr in errors: server responses can contain drafts.
-	output, err := cmd.Output()
+	output, err := OutputInOwnGroup(cmd)
 	if err != nil {
 		return fmt.Errorf("queue acceptance unconfirmed (not retried): %w", err)
 	}
