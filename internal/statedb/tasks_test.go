@@ -1,6 +1,7 @@
 package statedb
 
 import (
+	"errors"
 	"reflect"
 	"testing"
 	"time"
@@ -39,6 +40,7 @@ func TestTasks_InsertReadAndUpdateState(t *testing.T) {
 	}
 	want := *task
 	want.State, want.StateSeq, want.StateReason, want.UpdatedAt = "failed", 1, "agent session deleted", later
+	want.ETANotifiedAt = later
 	if !reflect.DeepEqual(*got, want) {
 		t.Fatalf("GetTask = %+v, want %+v", *got, want)
 	}
@@ -109,16 +111,28 @@ func TestTasks_NoETAReadsAsZeroTime(t *testing.T) {
 	}
 }
 
-func TestTaskArtifacts_InsertSumsInlineBytes(t *testing.T) {
+func artifact(id string, inline int, at time.Time) TaskArtifactRow {
+	return TaskArtifactRow{ID: id, TaskID: "t-1", Name: id, PartsJSON: []byte(`[{"text":"x"}]`), InlineBytes: inline, CreatedAt: at}
+}
+
+func TestApplyTaskTransition_WritesArtifactsAndHistoryWithTheChange(t *testing.T) {
 	db := newTestDB(t)
 	at := time.UnixMilli(1_780_000_000_000)
-	for _, a := range []TaskArtifactRow{
-		{ID: "a-1", TaskID: "t-1", Name: "report", PartsJSON: []byte(`[{"text":"ok"}]`), InlineBytes: 2, CreatedAt: at},
-		{ID: "a-2", TaskID: "t-1", Name: "log", PartsJSON: []byte(`[{"text":"abc"}]`), InlineBytes: 3, CreatedAt: at},
-	} {
-		if err := db.InsertTaskArtifact(&a); err != nil {
-			t.Fatalf("InsertTaskArtifact %s: %v", a.ID, err)
-		}
+	if err := db.InsertTask(&TaskRow{ID: "t-1", State: "working", StateSeq: 1, AgentSession: "agent", ClientSession: "client", CreatedAt: at, UpdatedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	question := &MessageRow{ID: "m-q", Kind: MessageKindMessage, Role: MessageRoleAgent, FromSession: "agent", ToSession: "client", TaskID: "t-1", Text: "which branch?", CreatedAt: at, UpdatedAt: at}
+	if _, ok, err := db.ApplyTaskTransition(&TaskTransition{TaskID: "t-1", SeenSeq: 1, State: "input_required", At: at, HistoryMessage: question}); err != nil || !ok {
+		t.Fatalf("ApplyTaskTransition input_required = %v, %v", ok, err)
+	}
+	if m, err := db.GetMessage("m-q"); err != nil || m.Text != "which branch?" {
+		t.Fatalf("history message = %+v, %v", m, err)
+	}
+	if _, ok, err := db.ApplyTaskTransition(&TaskTransition{
+		TaskID: "t-1", SeenSeq: 2, State: "completed", At: at,
+		Artifacts: []TaskArtifactRow{artifact("a-1", 2, at), artifact("a-2", 3, at)},
+	}); err != nil || !ok {
+		t.Fatalf("ApplyTaskTransition completed = %v, %v", ok, err)
 	}
 	got, err := db.ListTaskArtifacts("t-1")
 	if err != nil || len(got) != 2 || got[0].ID != "a-1" {
@@ -126,6 +140,123 @@ func TestTaskArtifacts_InsertSumsInlineBytes(t *testing.T) {
 	}
 	if n, err := db.TaskInlineBytes("t-1"); err != nil || n != 5 {
 		t.Fatalf("TaskInlineBytes = %d, %v; want 5", n, err)
+	}
+}
+
+// A losing terminal report must attach nothing, and a refused question must leave no message.
+func TestApplyTaskTransition_LosingMoveWritesNoArtifactOrHistory(t *testing.T) {
+	db := newTestDB(t)
+	at := time.UnixMilli(1_780_000_000_000)
+	if err := db.InsertTask(&TaskRow{ID: "t-1", State: "working", StateSeq: 2, AgentSession: "agent", CreatedAt: at, UpdatedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	question := &MessageRow{ID: "m-q", Kind: MessageKindMessage, Role: MessageRoleAgent, TaskID: "t-1", Text: "?", CreatedAt: at, UpdatedAt: at}
+	if _, ok, err := db.ApplyTaskTransition(&TaskTransition{
+		TaskID: "t-1", SeenSeq: 1, State: "input_required", At: at,
+		Artifacts: []TaskArtifactRow{artifact("a-1", 2, at)}, HistoryMessage: question,
+	}); err != nil || ok {
+		t.Fatalf("ApplyTaskTransition on a stale seq = %v, %v; want false, nil", ok, err)
+	}
+	if got, err := db.ListTaskArtifacts("t-1"); err != nil || len(got) != 0 {
+		t.Fatalf("artifacts after a lost move = %+v, %v; want none", got, err)
+	}
+	if _, err := db.GetMessage("m-q"); err == nil {
+		t.Fatal("a lost move stored its history message")
+	}
+}
+
+func TestApplyTaskTransition_ArtifactsPastTheLimitWriteNothing(t *testing.T) {
+	db := newTestDB(t)
+	at := time.UnixMilli(1_780_000_000_000)
+	if err := db.InsertTask(&TaskRow{ID: "t-1", State: "working", StateSeq: 1, AgentSession: "agent", CreatedAt: at, UpdatedAt: at}); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok, err := db.ApplyTaskTransition(&TaskTransition{
+		TaskID: "t-1", SeenSeq: 1, State: "input_required", At: at,
+		Artifacts: []TaskArtifactRow{artifact("a-1", MaxTaskInlineBytes-10, at)},
+	}); err != nil || !ok {
+		t.Fatalf("ApplyTaskTransition under the limit = %v, %v", ok, err)
+	}
+	_, ok, err := db.ApplyTaskTransition(&TaskTransition{
+		TaskID: "t-1", SeenSeq: 2, State: "completed", At: at,
+		Artifacts:      []TaskArtifactRow{artifact("a-2", 6, at), artifact("a-3", 5, at)},
+		HistoryMessage: &MessageRow{ID: "m-h", Kind: MessageKindMessage, Role: MessageRoleAgent, TaskID: "t-1", CreatedAt: at, UpdatedAt: at},
+	})
+	var tooLarge *ArtifactsTooLargeError
+	if !errors.As(err, &tooLarge) || ok {
+		t.Fatalf("ApplyTaskTransition past the limit = %v, %v; want *ArtifactsTooLargeError", ok, err)
+	}
+	if want := (ArtifactsTooLargeError{TaskID: "t-1", InlineBytes: MaxTaskInlineBytes + 1, Limit: MaxTaskInlineBytes}); *tooLarge != want {
+		t.Fatalf("error = %+v, want %+v", *tooLarge, want)
+	}
+	if got, err := db.GetTask("t-1"); err != nil || got.State != "input_required" || got.StateSeq != 2 {
+		t.Fatalf("task = %+v, %v; want input_required at seq 2", got, err)
+	}
+	if n, err := db.TaskInlineBytes("t-1"); err != nil || n != MaxTaskInlineBytes-10 {
+		t.Fatalf("TaskInlineBytes = %d, %v; want only the first artifact", n, err)
+	}
+	if _, err := db.GetMessage("m-h"); err == nil {
+		t.Fatal("a refused artifact set stored its history message")
+	}
+	if _, ok, err := db.ApplyTaskTransition(&TaskTransition{
+		TaskID: "t-1", SeenSeq: 2, State: "completed", At: at,
+		Artifacts: []TaskArtifactRow{artifact("a-2", 10, at)},
+	}); err != nil || !ok {
+		t.Fatalf("ApplyTaskTransition at exactly the limit = %v, %v", ok, err)
+	}
+}
+
+// A task that ends before its ETA owes no ETA message and must leave the ETA scan.
+func TestApplyTaskTransition_TerminalMoveSettlesTheETA(t *testing.T) {
+	at := time.UnixMilli(1_780_000_000_000)
+	later := at.Add(time.Minute)
+	for _, tc := range []struct {
+		name, state string
+		notified    time.Time
+		want        time.Time
+	}{
+		{"terminal move sets it", "completed", time.Time{}, later},
+		{"rejected counts as terminal", "rejected", time.Time{}, later},
+		{"open move leaves it unset", "input_required", time.Time{}, time.Time{}},
+		{"terminal move keeps a sent notice", "failed", at, at},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := newTestDB(t)
+			if err := db.InsertTask(&TaskRow{ID: "t-1", State: "working", StateSeq: 1, AgentSession: "agent", ETA: at.Add(time.Hour), ETANotifiedAt: tc.notified, CreatedAt: at, UpdatedAt: at}); err != nil {
+				t.Fatal(err)
+			}
+			if _, ok, err := db.ApplyTaskTransition(&TaskTransition{TaskID: "t-1", SeenSeq: 1, State: tc.state, At: later}); err != nil || !ok {
+				t.Fatalf("ApplyTaskTransition = %v, %v", ok, err)
+			}
+			got, err := db.GetTask("t-1")
+			if err != nil || !got.ETANotifiedAt.Equal(tc.want) {
+				t.Fatalf("ETANotifiedAt = %v, %v; want %v", got.ETANotifiedAt, err, tc.want)
+			}
+		})
+	}
+}
+
+// The command that changed the state reaches its own fresh rows inside their lease.
+func TestTaskNotifications_ListPendingForTaskReadsOneStateChange(t *testing.T) {
+	db := newTestDB(t)
+	at := time.UnixMilli(1_780_000_000_000)
+	lease := at.Add(DeliveryLease)
+	for _, n := range []TaskNotificationRow{
+		{TaskID: "t-1", RecipientSession: "client", StateSeq: 3, TaskState: "canceled", Status: NotificationPending, NextAttemptAt: lease, CreatedAt: at},
+		{TaskID: "t-1", RecipientSession: "agent", StateSeq: 3, TaskState: "canceled", Status: NotificationPending, NextAttemptAt: lease, CreatedAt: at},
+		{TaskID: "t-1", RecipientSession: "client", StateSeq: 2, TaskState: "input_required", Status: NotificationPending, NextAttemptAt: lease, CreatedAt: at},
+		{TaskID: "t-2", RecipientSession: "client", StateSeq: 3, TaskState: "failed", Status: NotificationPending, NextAttemptAt: lease, CreatedAt: at},
+	} {
+		if err := db.InsertTaskNotification(&n); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := db.MarkTaskNotificationDelivered("t-1", "agent", 3); err != nil {
+		t.Fatal(err)
+	}
+	got, err := db.ListPendingTaskNotificationsForTask("t-1", 3)
+	if err != nil || len(got) != 1 || got[0].RecipientSession != "client" || got[0].StateSeq != 3 {
+		t.Fatalf("ListPendingTaskNotificationsForTask = %+v, %v; want the client row of seq 3", got, err)
 	}
 }
 

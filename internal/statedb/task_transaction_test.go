@@ -21,12 +21,15 @@ func seedTransitionTask(t *testing.T, db *StateDB, client, agent string, at time
 		t.Fatal(err)
 	}
 	for _, id := range targets {
-		if err := db.InsertPushTarget(&PushTargetRow{ID: id, TaskID: "t-1", ArgvJSON: []byte(`["/bin/push"]`), CreatedAt: at}); err != nil {
-			t.Fatal(err)
+		if ok, err := db.AddPushTarget(&PushTargetRow{ID: id, TaskID: "t-1", ArgvJSON: []byte(`["/bin/push"]`), CreatedAt: at}, 2); err != nil || !ok {
+			t.Fatalf("AddPushTarget %s = %v, %v", id, ok, err)
 		}
 	}
-	if err := db.InsertPushTarget(&PushTargetRow{ID: "p-other", TaskID: "t-other", ArgvJSON: []byte(`["/bin/push"]`), CreatedAt: at}); err != nil {
+	if err := db.InsertTask(&TaskRow{ID: "t-other", State: "working", StateSeq: 1, AgentSession: agent, CreatedAt: at, UpdatedAt: at}); err != nil {
 		t.Fatal(err)
+	}
+	if ok, err := db.AddPushTarget(&PushTargetRow{ID: "p-other", TaskID: "t-other", ArgvJSON: []byte(`["/bin/push"]`), CreatedAt: at}, 1); err != nil || !ok {
+		t.Fatalf("AddPushTarget p-other = %v, %v", ok, err)
 	}
 }
 
@@ -171,8 +174,12 @@ func TestInsertMessageWithTask_WritesContextMessageAndTask(t *testing.T) {
 	at := time.UnixMilli(1_780_000_000_000)
 	m := &MessageRow{ID: "m-1", Kind: MessageKindMessage, Role: MessageRoleUser, FromSession: "client", ToSession: "agent", ContextID: "ctx-1", Text: "run tests", CreatedAt: at, UpdatedAt: at}
 	task := &TaskRow{ID: "t-1", ContextID: "ctx-1", State: "submitted", CreatedByMessageID: "m-1", AgentSession: "agent", ClientSession: "client", CreatedAt: at, UpdatedAt: at}
-	if err := db.InsertMessageWithTask(m, task); err != nil {
+	targets := []PushTargetRow{{ID: "p-1", TaskID: "t-1", ArgvJSON: []byte(`["/bin/push"]`), CreatedAt: at}}
+	if err := db.InsertMessageWithTask(m, task, targets); err != nil {
 		t.Fatalf("InsertMessageWithTask: %v", err)
+	}
+	if got, err := db.ListPushTargets("t-1"); err != nil || !reflect.DeepEqual(got, targets) {
+		t.Fatalf("ListPushTargets = %+v, %v; want %+v", got, err, targets)
 	}
 	if ok, err := db.ContextExists("ctx-1"); err != nil || !ok {
 		t.Fatalf("ContextExists = %v, %v", ok, err)
@@ -183,7 +190,7 @@ func TestInsertMessageWithTask_WritesContextMessageAndTask(t *testing.T) {
 	if got, err := db.GetTask("t-1"); err != nil || got.CreatedByMessageID != "m-1" {
 		t.Fatalf("GetTask = %+v, %v", got, err)
 	}
-	if err := db.InsertMessageWithTask(m, task); err != nil {
+	if err := db.InsertMessageWithTask(m, task, targets); err != nil {
 		t.Fatalf("repeated InsertMessageWithTask: %v", err)
 	}
 }
@@ -191,7 +198,7 @@ func TestInsertMessageWithTask_WritesContextMessageAndTask(t *testing.T) {
 func TestInsertMessageWithTask_PlainSendWritesTheMessageAlone(t *testing.T) {
 	db := newTestDB(t)
 	at := time.UnixMilli(1_780_000_000_000)
-	if err := db.InsertMessageWithTask(&MessageRow{ID: "m-1", Kind: MessageKindMessage, Role: MessageRoleUser, Text: "hi", CreatedAt: at, UpdatedAt: at}, nil); err != nil {
+	if err := db.InsertMessageWithTask(&MessageRow{ID: "m-1", Kind: MessageKindMessage, Role: MessageRoleUser, Text: "hi", CreatedAt: at, UpdatedAt: at}, nil, nil); err != nil {
 		t.Fatalf("InsertMessageWithTask: %v", err)
 	}
 	if _, err := db.GetMessage("m-1"); err != nil {
@@ -207,13 +214,28 @@ func TestInsertMessageWithTask_BadRoleWritesNothing(t *testing.T) {
 	at := time.UnixMilli(1_780_000_000_000)
 	m := &MessageRow{ID: "m-1", Kind: MessageKindMessage, Role: "system", ContextID: "ctx-1", CreatedAt: at, UpdatedAt: at}
 	task := &TaskRow{ID: "t-1", ContextID: "ctx-1", State: "submitted", AgentSession: "agent", CreatedAt: at, UpdatedAt: at}
-	if err := db.InsertMessageWithTask(m, task); err == nil {
+	if err := db.InsertMessageWithTask(m, task, []PushTargetRow{{ID: "p-1", TaskID: "t-1", ArgvJSON: []byte(`["/bin/push"]`), CreatedAt: at}}); err == nil {
 		t.Fatal("InsertMessageWithTask with role system returned no error")
+	}
+	if got, _ := db.ListPushTargets("t-1"); len(got) != 0 {
+		t.Fatalf("a refused message left push targets behind: %+v", got)
 	}
 	if ok, _ := db.ContextExists("ctx-1"); ok {
 		t.Fatal("a refused message left its context behind")
 	}
 	if _, err := db.GetTask("t-1"); err == nil {
 		t.Fatal("a refused message left its task behind")
+	}
+}
+
+func TestInsertMessageWithTask_TargetsWithoutATaskAreRefused(t *testing.T) {
+	db := newTestDB(t)
+	at := time.UnixMilli(1_780_000_000_000)
+	m := &MessageRow{ID: "m-1", Kind: MessageKindMessage, Role: MessageRoleUser, Text: "hi", CreatedAt: at, UpdatedAt: at}
+	if err := db.InsertMessageWithTask(m, nil, []PushTargetRow{{ID: "p-1", TaskID: "t-1", ArgvJSON: []byte(`["/bin/push"]`), CreatedAt: at}}); err == nil {
+		t.Fatal("InsertMessageWithTask with targets and no task returned no error")
+	}
+	if _, err := db.GetMessage("m-1"); err == nil {
+		t.Fatal("a refused send stored its message")
 	}
 }

@@ -61,7 +61,7 @@ func (s *StateDB) InsertSentinelScan(r *SentinelScanRow) error {
 
 // ListPendingSentinelScans returns every pending scan, oldest first.
 func (s *StateDB) ListPendingSentinelScans() ([]SentinelScanRow, error) {
-	rows, err := s.db.Query(`
+	out, err := s.querySentinelScans(`
 		SELECT session_id, transcript_path, offset, status, created_at, updated_at
 		FROM sentinel_scans WHERE status = ?
 		ORDER BY created_at, session_id, transcript_path, offset
@@ -69,19 +69,41 @@ func (s *StateDB) ListPendingSentinelScans() ([]SentinelScanRow, error) {
 	if err != nil {
 		return nil, fmt.Errorf("statedb: list pending sentinel scans: %w", err)
 	}
+	return out, nil
+}
+
+// ListPendingSentinelScansFor returns the pending scans of sessionID, oldest
+// first, read over the primary key.
+func (s *StateDB) ListPendingSentinelScansFor(sessionID string) ([]SentinelScanRow, error) {
+	out, err := s.querySentinelScans(`
+		SELECT session_id, transcript_path, offset, status, created_at, updated_at
+		FROM sentinel_scans WHERE session_id = ? AND status = ?
+		ORDER BY created_at, transcript_path, offset
+	`, sessionID, SentinelScanPending)
+	if err != nil {
+		return nil, fmt.Errorf("statedb: list pending sentinel scans of session %s: %w", sessionID, err)
+	}
+	return out, nil
+}
+
+func (s *StateDB) querySentinelScans(query string, args ...any) ([]SentinelScanRow, error) {
+	rows, err := s.db.Query(query, args...)
+	if err != nil {
+		return nil, err
+	}
 	defer rows.Close()
 	var out []SentinelScanRow
 	for rows.Next() {
 		var r SentinelScanRow
 		var created, updated int64
 		if err := rows.Scan(&r.SessionID, &r.TranscriptPath, &r.Offset, &r.Status, &created, &updated); err != nil {
-			return nil, fmt.Errorf("statedb: scan pending sentinel scan: %w", err)
+			return nil, fmt.Errorf("scan sentinel scan: %w", err)
 		}
 		r.CreatedAt, r.UpdatedAt = time.UnixMilli(created), time.UnixMilli(updated)
 		out = append(out, r)
 	}
 	if err := rows.Err(); err != nil {
-		return nil, fmt.Errorf("statedb: list pending sentinel scans: %w", err)
+		return nil, err
 	}
 	return out, nil
 }
