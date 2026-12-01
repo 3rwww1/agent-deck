@@ -43,6 +43,7 @@ const taskNotificationsSchema = `
 		task_id           TEXT NOT NULL,
 		recipient_session TEXT NOT NULL,
 		state_seq         INTEGER NOT NULL,
+		message_id        TEXT NOT NULL DEFAULT '',
 		task_state        TEXT NOT NULL,
 		status            TEXT NOT NULL,
 		attempts          INTEGER NOT NULL DEFAULT 0,
@@ -206,12 +207,13 @@ func (s *StateDB) TaskInlineBytes(taskID string) (int, error) {
 }
 
 // TaskNotificationRow is one state change a client session must hear about.
-// TaskState is the state that change reached; NextAttemptAt is zero when no
-// retry is scheduled.
+// MessageID is the notification message every retry resends, TaskState the
+// state that change reached; NextAttemptAt is zero when no retry is scheduled.
 type TaskNotificationRow struct {
 	TaskID           string
 	RecipientSession string
 	StateSeq         int64
+	MessageID        string
 	TaskState        string
 	Status           string
 	Attempts         int
@@ -224,9 +226,9 @@ type TaskNotificationRow struct {
 func (s *StateDB) InsertTaskNotification(n *TaskNotificationRow) error {
 	err := withBusyRetry(func() error {
 		_, err := s.db.Exec(`
-			INSERT OR IGNORE INTO task_notifications (task_id, recipient_session, state_seq, task_state, status, attempts, next_attempt_at, created_at)
-			VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-		`, n.TaskID, n.RecipientSession, n.StateSeq, n.TaskState, n.Status, n.Attempts, nullableMillis(n.NextAttemptAt), n.CreatedAt.UnixMilli())
+			INSERT OR IGNORE INTO task_notifications (task_id, recipient_session, state_seq, message_id, task_state, status, attempts, next_attempt_at, created_at)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`, n.TaskID, n.RecipientSession, n.StateSeq, n.MessageID, n.TaskState, n.Status, n.Attempts, nullableMillis(n.NextAttemptAt), n.CreatedAt.UnixMilli())
 		return err
 	})
 	if err != nil {
@@ -235,7 +237,7 @@ func (s *StateDB) InsertTaskNotification(n *TaskNotificationRow) error {
 	return nil
 }
 
-const taskNotificationColumns = `task_id, recipient_session, state_seq, task_state, status, attempts, next_attempt_at, created_at`
+const taskNotificationColumns = `task_id, recipient_session, state_seq, message_id, task_state, status, attempts, next_attempt_at, created_at`
 
 // ListPendingTaskNotifications returns the notifications held for recipient,
 // oldest first.
@@ -276,7 +278,7 @@ func (s *StateDB) queryTaskNotifications(query string, args ...any) ([]TaskNotif
 		var n TaskNotificationRow
 		var next sql.NullInt64
 		var created int64
-		if err := rows.Scan(&n.TaskID, &n.RecipientSession, &n.StateSeq, &n.TaskState, &n.Status, &n.Attempts, &next, &created); err != nil {
+		if err := rows.Scan(&n.TaskID, &n.RecipientSession, &n.StateSeq, &n.MessageID, &n.TaskState, &n.Status, &n.Attempts, &next, &created); err != nil {
 			return nil, fmt.Errorf("scan notification: %w", err)
 		}
 		n.NextAttemptAt, n.CreatedAt = timeFromNullMillis(next), time.UnixMilli(created)
@@ -288,18 +290,29 @@ func (s *StateDB) queryTaskNotifications(query string, args ...any) ([]TaskNotif
 	return out, nil
 }
 
-// RecordTaskNotificationAttempt counts one refused push of a notification
-// and sets its next attempt time, zero for none.
-func (s *StateDB) RecordTaskNotificationAttempt(taskID, recipient string, stateSeq int64, next time.Time) error {
+// ClaimTaskNotification takes the next push of a notification before it
+// runs: it counts the attempt and moves next_attempt_at to next, the lease,
+// only while the row is pending with seenAttempts attempts. Of two callers
+// that read the same row, one gets true.
+func (s *StateDB) ClaimTaskNotification(taskID, recipient string, stateSeq int64, seenAttempts int, next time.Time) (bool, error) {
 	ok, err := s.execAffected(`
 		UPDATE task_notifications SET attempts = attempts + 1, next_attempt_at = ?
-		WHERE task_id = ? AND recipient_session = ? AND state_seq = ?
-	`, nullableMillis(next), taskID, recipient, stateSeq)
+		WHERE task_id = ? AND recipient_session = ? AND state_seq = ? AND status = ? AND attempts = ?
+	`, nullableMillis(next), taskID, recipient, stateSeq, NotificationPending, seenAttempts)
 	if err != nil {
-		return fmt.Errorf("statedb: record attempt of notification of task %s for %s: %w", taskID, recipient, err)
+		return false, fmt.Errorf("statedb: claim notification of task %s for %s: %w", taskID, recipient, err)
 	}
-	if !ok {
-		return fmt.Errorf("statedb: record attempt of notification of task %s for %s: %w", taskID, recipient, sql.ErrNoRows)
+	return ok, nil
+}
+
+// MarkTaskNotificationDelivered closes one notification once its push is
+// accepted. Closing a delivered row again is a no-op.
+func (s *StateDB) MarkTaskNotificationDelivered(taskID, recipient string, stateSeq int64) error {
+	if _, err := s.execAffected(`
+		UPDATE task_notifications SET status = ?
+		WHERE task_id = ? AND recipient_session = ? AND state_seq = ?
+	`, NotificationDelivered, taskID, recipient, stateSeq); err != nil {
+		return fmt.Errorf("statedb: mark notification of task %s for %s delivered: %w", taskID, recipient, err)
 	}
 	return nil
 }

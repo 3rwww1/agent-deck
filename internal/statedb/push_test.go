@@ -40,12 +40,18 @@ func TestPushDeliveries_OneRowPerTargetAndStateChange(t *testing.T) {
 	if err != nil || !created {
 		t.Fatalf("EnsurePushDelivery for the same state reached again = %v, %v; want a new row", created, err)
 	}
-	if err := db.RecordPushAttempt("d-3", DeliveryDelivered, time.Time{}, ""); err != nil {
-		t.Fatal(err)
+	if ok, err := db.ClaimPushDelivery("d-3", 0, time.Time{}); err != nil || !ok {
+		t.Fatalf("ClaimPushDelivery d-3 = %v, %v", ok, err)
+	}
+	if ok, err := db.RecordPushResult("d-3", 1, DeliveryDelivered, time.Time{}, ""); err != nil || !ok {
+		t.Fatalf("RecordPushResult d-3 = %v, %v", ok, err)
 	}
 	next := at.Add(30 * time.Second)
-	if err := db.RecordPushAttempt("d-1", DeliveryPending, next, "exit status 1"); err != nil {
-		t.Fatalf("RecordPushAttempt: %v", err)
+	if ok, err := db.ClaimPushDelivery("d-1", 0, next); err != nil || !ok {
+		t.Fatalf("ClaimPushDelivery d-1 = %v, %v", ok, err)
+	}
+	if ok, err := db.RecordPushResult("d-1", 1, DeliveryPending, next, "exit status 1"); err != nil || !ok {
+		t.Fatalf("RecordPushResult d-1 = %v, %v", ok, err)
 	}
 	due, err := db.ListDuePushDeliveries(next)
 	if err != nil {
@@ -59,10 +65,54 @@ func TestPushDeliveries_OneRowPerTargetAndStateChange(t *testing.T) {
 	if due, _ := db.ListDuePushDeliveries(next.Add(-time.Millisecond)); len(due) != 0 {
 		t.Fatalf("a delivery not yet due was listed: %+v", due)
 	}
-	if err := db.RecordPushAttempt("d-1", DeliveryDelivered, time.Time{}, ""); err != nil {
-		t.Fatal(err)
+	if ok, err := db.ClaimPushDelivery("d-1", 1, time.Time{}); err != nil || !ok {
+		t.Fatalf("ClaimPushDelivery d-1 retry = %v, %v", ok, err)
+	}
+	if ok, err := db.RecordPushResult("d-1", 2, DeliveryDelivered, time.Time{}, ""); err != nil || !ok {
+		t.Fatalf("RecordPushResult d-1 retry = %v, %v", ok, err)
 	}
 	if due, _ := db.ListDuePushDeliveries(next.Add(time.Hour)); len(due) != 0 {
 		t.Fatalf("a delivered row is still due: %+v", due)
+	}
+}
+
+func TestPushDeliveries_ClaimIsCompareAndSet(t *testing.T) {
+	db := newTestDB(t)
+	at := time.UnixMilli(1_780_000_000_000)
+	lease := at.Add(30 * time.Second)
+	d := &PushDeliveryRow{ID: "d-1", PushTargetID: "p-1", StateSeq: 1, TaskState: "completed", Status: DeliveryPending, FirstAttemptAt: at, NextAttemptAt: lease}
+	if _, err := db.EnsurePushDelivery(d); err != nil {
+		t.Fatal(err)
+	}
+	// Two drains read the same due row; only one may run the command.
+	next := lease.Add(time.Minute)
+	claims := 0
+	for i := 0; i < 2; i++ {
+		ok, err := db.ClaimPushDelivery("d-1", 0, next)
+		if err != nil {
+			t.Fatalf("ClaimPushDelivery #%d: %v", i+1, err)
+		}
+		if ok {
+			claims++
+		}
+	}
+	if claims != 1 {
+		t.Fatalf("claims on one read = %d, want 1", claims)
+	}
+	if ok, err := db.ClaimPushDelivery("missing", 0, next); err != nil || ok {
+		t.Fatalf("claim of a missing row = %v, %v; want false, nil", ok, err)
+	}
+	// A slow owner whose lease ran out must not overwrite the next owner's result.
+	if ok, err := db.ClaimPushDelivery("d-1", 1, next.Add(time.Minute)); err != nil || !ok {
+		t.Fatalf("second claim after the lease = %v, %v", ok, err)
+	}
+	if ok, err := db.RecordPushResult("d-1", 1, DeliveryPending, next, "stale owner"); err != nil || ok {
+		t.Fatalf("stale RecordPushResult = %v, %v; want false, nil", ok, err)
+	}
+	if ok, err := db.RecordPushResult("d-1", 2, DeliveryDelivered, time.Time{}, ""); err != nil || !ok {
+		t.Fatalf("current RecordPushResult = %v, %v", ok, err)
+	}
+	if ok, err := db.ClaimPushDelivery("d-1", 2, next); err != nil || ok {
+		t.Fatalf("claim of a delivered row = %v, %v; want false, nil", ok, err)
 	}
 }
