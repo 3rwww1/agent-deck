@@ -92,6 +92,8 @@ For task-oriented examples see the [CLI guide](../../skills/agent-deck/reference
     - [`mcp server status`](#agent-deck-mcp-server-status)
     - [`mcp server stop`](#agent-deck-mcp-server-stop)
 - [`mcp-proxy`](#agent-deck-mcp-proxy)
+- [`message`](#agent-deck-message)
+  - [`message send`](#agent-deck-message-send)
 - [`migrate-paths`](#agent-deck-migrate-paths)
 - [`msg`](#agent-deck-msg)
 - [`mv`](#agent-deck-mv)
@@ -237,6 +239,11 @@ For task-oriented examples see the [CLI guide](../../skills/agent-deck/reference
 - [`status`](#agent-deck-status)
 - [`switch`](#agent-deck-switch)
 - [`system`](#agent-deck-system)
+- [`task`](#agent-deck-task)
+  - [`task complete`](#agent-deck-task-complete)
+  - [`task fail`](#agent-deck-task-fail)
+  - [`task get`](#agent-deck-task-get)
+  - [`task working`](#agent-deck-task-working)
 - [`telegram-doctor`](#agent-deck-telegram-doctor)
 - [`telemetry`](#agent-deck-telemetry)
 - [`tmux-hooks`](#agent-deck-tmux-hooks)
@@ -365,6 +372,8 @@ Commands:
   update           Check for and install updates
   inbox            Read completion records: inbox [drain|peek|stats|export] [<id>|self] [--json]
   msg              Read the comms ledger: msg read|peek|ack|export|stats [--json]
+  message          Send an A2A Message to an Agent session: message send <id> <text> [--expect-result] [--json]
+  task             Read or move a Task: task get|working|complete|fail <id> [--json]
   events           Follow, publish and count events: events follow|stats|publish [--jsonl]
   feedback         File a bug or idea, rate this version, see your reports: feedback bug|idea|mine|fixed
   costs            Spend per session and day: costs summary [--json]
@@ -2480,6 +2489,44 @@ Options:
 
 ```text
 Usage: agent-deck mcp-proxy <socket-path>
+```
+
+## agent-deck message
+
+```text
+Usage: agent-deck message send <session> [<text> | --message-file <path>]
+           [--expect-result] [--task <id>] [--context <id>]
+           [--eta <time>] [--push-cmd <argv-json>] [--start-if-stopped] [--json]
+
+Send a Message to an Agent session through its native intake.
+--expect-result makes the Message create a Task; follow it with agent-deck task get.
+```
+
+## agent-deck message send
+
+```text
+Usage: agent-deck message send <session> [<text> | --message-file <path>]
+           [--expect-result] [--task <id>] [--context <id>]
+           [--eta <time>] [--push-cmd <argv-json>] [--start-if-stopped] [--json]
+
+Send a Message to an Agent session through its native intake.
+--expect-result makes the Message create a Task; follow it with agent-deck task get.
+  -context string
+    	Join this Context
+  -eta string
+    	Expected end: an RFC 3339 time or a duration such as 30m
+  -expect-result
+    	Create a Task the Agent session reports on
+  -json
+    	Output as JSON
+  -message-file string
+    	Read the text from this file, - for stdin
+  -push-cmd string
+    	Push target command as a JSON array of strings
+  -start-if-stopped
+    	Start a stopped Agent session, then deliver
+  -task string
+    	Reply to this Task
 ```
 
 ## agent-deck migrate-paths
@@ -5639,6 +5686,77 @@ Usage: agent-deck system <subcommand>
 
 Subcommands:
   stats    Print this host's CPU/memory/disk/load snapshot
+```
+
+## agent-deck task
+
+```text
+Usage: agent-deck task get <id> [--json]
+       agent-deck task working <id> [--json]
+       agent-deck task complete <id> [--artifact-file <path>] [--artifact-link <url>] [--artifact-text <text>] [--json]
+       agent-deck task fail <id> [--reason <text>] [--json]
+
+Read a Task or move it to a new state. Artifact flags repeat, one Artifact each, in order.
+```
+
+## agent-deck task complete
+
+```text
+Usage: agent-deck task get <id> [--json]
+       agent-deck task working <id> [--json]
+       agent-deck task complete <id> [--artifact-file <path>] [--artifact-link <url>] [--artifact-text <text>] [--json]
+       agent-deck task fail <id> [--reason <text>] [--json]
+
+Read a Task or move it to a new state. Artifact flags repeat, one Artifact each, in order.
+  -artifact-file value
+    	Attach a file by path (repeatable)
+  -artifact-link value
+    	Attach an https URL (repeatable)
+  -artifact-text value
+    	Attach inline text (repeatable)
+  -json
+    	Output as JSON
+```
+
+## agent-deck task fail
+
+```text
+Usage: agent-deck task get <id> [--json]
+       agent-deck task working <id> [--json]
+       agent-deck task complete <id> [--artifact-file <path>] [--artifact-link <url>] [--artifact-text <text>] [--json]
+       agent-deck task fail <id> [--reason <text>] [--json]
+
+Read a Task or move it to a new state. Artifact flags repeat, one Artifact each, in order.
+  -json
+    	Output as JSON
+  -reason string
+    	Why the Task failed
+```
+
+## agent-deck task get
+
+```text
+Usage: agent-deck task get <id> [--json]
+       agent-deck task working <id> [--json]
+       agent-deck task complete <id> [--artifact-file <path>] [--artifact-link <url>] [--artifact-text <text>] [--json]
+       agent-deck task fail <id> [--reason <text>] [--json]
+
+Read a Task or move it to a new state. Artifact flags repeat, one Artifact each, in order.
+  -json
+    	Output as JSON
+```
+
+## agent-deck task working
+
+```text
+Usage: agent-deck task get <id> [--json]
+       agent-deck task working <id> [--json]
+       agent-deck task complete <id> [--artifact-file <path>] [--artifact-link <url>] [--artifact-text <text>] [--json]
+       agent-deck task fail <id> [--reason <text>] [--json]
+
+Read a Task or move it to a new state. Artifact flags repeat, one Artifact each, in order.
+  -json
+    	Output as JSON
 ```
 
 ## agent-deck telegram-doctor

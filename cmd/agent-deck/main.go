@@ -876,6 +876,12 @@ func main() {
 		case "msg":
 			handleMsg(profile, args[1:])
 			return
+		case "message":
+			handleMessage(profile, args[1:])
+			return
+		case "task":
+			handleTask(profile, args[1:])
+			return
 		case "feedback":
 			handleFeedback(args[1:])
 			return
@@ -1882,7 +1888,7 @@ var commandRegistry = map[string]bool{
 	"uninstall": true, "migrate-paths": true, "hook-handler": true,
 	"codex-notify": true, "hooks": true, "codex-hooks": true, "gemini-hooks": true,
 	"hermes-hooks": true, "kimi-hooks": true, "cursor-hooks": true, "tmux-hooks": true, "pi-hooks": true, "deepseek": true, "notify-daemon": true,
-	"run-task": true, "inbox": true, "msg": true, "feedback": true, "whats-new": true, "telemetry": true,
+	"run-task": true, "inbox": true, "msg": true, "message": true, "task": true, "feedback": true, "whats-new": true, "telemetry": true,
 	"debug-dump": true, "version": true, "--version": true, "-v": true,
 	"help": true, "--help": true, "-h": true, "completion": true,
 	"__complete": true,
@@ -5269,6 +5275,8 @@ func printHelp() {
 	fmt.Println("  update           Check for and install updates")
 	fmt.Println("  inbox            Read completion records: inbox [drain|peek|stats|export] [<id>|self] [--json]")
 	fmt.Println("  msg              Read the comms ledger: msg read|peek|ack|export|stats [--json]")
+	fmt.Println("  message          Send an A2A Message to an Agent session: message send <id> <text> [--expect-result] [--json]")
+	fmt.Println("  task             Read or move a Task: task get|working|complete|fail <id> [--json]")
 	fmt.Println("  events           Follow, publish and count events: events follow|stats|publish [--jsonl]")
 	fmt.Println("  feedback         File a bug or idea, rate this version, see your reports: feedback bug|idea|mine|fixed")
 	fmt.Println("  costs            Spend per session and day: costs summary [--json]")

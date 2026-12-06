@@ -134,6 +134,8 @@ var completionTree = []completionNode{
 	},
 	{name: "inbox", subs: []string{"drain"}},
 	{name: "msg", subs: []string{"read", "peek", "ack", "export", "stats"}},
+	{name: "message", subs: []string{"send"}, args: map[string][]argKind{"send": {argSession}}},
+	{name: "task", subs: []string{"get", "working", "complete", "fail"}},
 	{
 		name: "session",
 		subs: []string{
