@@ -47,6 +47,10 @@ func For(inst *session.Instance) (Adapter, bool) {
 		return newClaudeAdapter(), true
 	case inst.Tool == "opencode" && openCodeQueueSupported(inst):
 		return newOpenCodeAdapter(), true
+	case session.IsCodexCompatible(inst.Tool):
+		if _, _, err := session.CodexQueueCommand(inst); err == nil {
+			return newCodexAdapter(), true
+		}
 	}
 	return nil, false
 }

@@ -26,7 +26,7 @@ func TestFor(t *testing.T) {
 		{"claude", "claude", false, "claude"},
 		{"opencode-2", "opencode", true, "opencode"},
 		{"opencode-1", "opencode", false, ""},
-		{"codex-before-spike", "codex", true, ""},
+		{"codex", "codex", false, "codex"},
 		{"shell", "shell", true, ""},
 		{"pi", "pi", true, ""},
 	} {
@@ -39,11 +39,16 @@ func TestFor(t *testing.T) {
 				got = "claude"
 			case *openCodeAdapter:
 				got = "opencode"
+			case *codexAdapter:
+				got = "codex"
 			}
 			if ok != (tc.want != "") || got != tc.want {
 				t.Fatalf("For(%s) = %T, %v; want %q", tc.tool, a, ok, tc.want)
 			}
 		})
+	}
+	if a, ok := For(&session.Instance{ID: "s-2", Tool: "codex", SSHHost: "build-host"}); ok || a != nil {
+		t.Fatalf("For(remote codex) = %T, %v; want no adapter", a, ok)
 	}
 	if a, ok := For(nil); ok || a != nil {
 		t.Fatalf("For(nil) = %T, %v", a, ok)
