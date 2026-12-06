@@ -132,7 +132,8 @@ func (e *ArtifactsTooLargeError) Error() string {
 	return fmt.Sprintf("statedb: artifacts of task %s reach %d inline bytes, past the %d limit", e.TaskID, e.InlineBytes, e.Limit)
 }
 
-func isTerminalTaskState(state string) bool {
+// IsTerminalTaskState reports whether no move leaves state.
+func IsTerminalTaskState(state string) bool {
 	switch state {
 	case "completed", "failed", "canceled", "rejected":
 		return true
@@ -200,7 +201,7 @@ func (s *StateDB) applyTaskTransition(tr *TaskTransition) (int64, bool, error) {
 		UPDATE tasks SET state = ?, state_reason = ?, state_seq = state_seq + 1, updated_at = ?,
 			eta_notified_at = CASE WHEN ? AND eta_notified_at IS NULL THEN ? ELSE eta_notified_at END
 		WHERE id = ? AND state_seq = ? RETURNING state_seq
-	`, tr.State, tr.Reason, tr.At.UnixMilli(), isTerminalTaskState(tr.State), tr.At.UnixMilli(), tr.TaskID, tr.SeenSeq).Scan(&seq)
+	`, tr.State, tr.Reason, tr.At.UnixMilli(), IsTerminalTaskState(tr.State), tr.At.UnixMilli(), tr.TaskID, tr.SeenSeq).Scan(&seq)
 	if errors.Is(err, sql.ErrNoRows) {
 		return 0, false, nil
 	}
