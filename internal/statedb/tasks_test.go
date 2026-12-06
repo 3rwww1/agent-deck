@@ -425,3 +425,38 @@ func TestTaskNotifications_MarkDeliveredClosesOnlyAPendingRow(t *testing.T) {
 		t.Fatalf("status = %q, want %q", status, NotificationAbandoned)
 	}
 }
+
+func TestTaskNotifications_RecordResultIsCompareAndSetOnAPendingRow(t *testing.T) {
+	db := newTestDB(t)
+	at := time.UnixMilli(1_780_000_000_000)
+	n := &TaskNotificationRow{TaskID: "t-1", RecipientSession: "client", StateSeq: 1, TaskState: "completed", Status: NotificationPending, CreatedAt: at}
+	if err := db.InsertTaskNotification(n); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.ClaimTaskNotification("t-1", "client", 1, 0, at.Add(30*time.Second)); err != nil || !ok {
+		t.Fatalf("claim = %v, %v", ok, err)
+	}
+	next := at.Add(time.Minute)
+	if ok, err := db.RecordTaskNotificationResult("t-1", "client", 1, 0, NotificationPending, next); err != nil || ok {
+		t.Fatalf("record on a stale attempt count = %v, %v; want false, nil", ok, err)
+	}
+	if ok, err := db.RecordTaskNotificationResult("t-1", "client", 1, 1, NotificationPending, next); err != nil || !ok {
+		t.Fatalf("record on the claimed attempt = %v, %v; want true, nil", ok, err)
+	}
+	due, err := db.ListDueTaskNotifications(next)
+	if err != nil || len(due) != 1 || !due[0].NextAttemptAt.Equal(next) || due[0].Attempts != 1 {
+		t.Fatalf("due after the record = %+v, %v", due, err)
+	}
+	if ok, err := db.RecordTaskNotificationResult("t-1", "client", 1, 1, NotificationPending, time.Time{}); err != nil || !ok {
+		t.Fatalf("park = %v, %v", ok, err)
+	}
+	if due, err := db.ListDueTaskNotifications(next.Add(time.Hour)); err != nil || len(due) != 0 {
+		t.Fatalf("a parked row is due: %+v, %v", due, err)
+	}
+	if err := db.MarkTaskNotificationDelivered("t-1", "client", 1); err != nil {
+		t.Fatal(err)
+	}
+	if ok, err := db.RecordTaskNotificationResult("t-1", "client", 1, 1, NotificationAbandoned, time.Time{}); err != nil || ok {
+		t.Fatalf("record on a delivered row = %v, %v; want false, nil", ok, err)
+	}
+}

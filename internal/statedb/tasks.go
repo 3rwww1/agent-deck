@@ -492,3 +492,17 @@ func (s *StateDB) MarkTaskNotificationDelivered(taskID, recipient string, stateS
 	}
 	return nil
 }
+
+// RecordTaskNotificationResult stores the outcome of the attempt that
+// ClaimTaskNotification counted as seenAttempts, while the row is still
+// pending. A zero next parks the row: no due list returns it again.
+func (s *StateDB) RecordTaskNotificationResult(taskID, recipient string, stateSeq int64, seenAttempts int, status string, next time.Time) (bool, error) {
+	ok, err := s.execAffected(`
+		UPDATE task_notifications SET status = ?, next_attempt_at = ?
+		WHERE task_id = ? AND recipient_session = ? AND state_seq = ? AND status = ? AND attempts = ?
+	`, status, nullableMillis(next), taskID, recipient, stateSeq, NotificationPending, seenAttempts)
+	if err != nil {
+		return false, fmt.Errorf("statedb: record result of notification of task %s for %s: %w", taskID, recipient, err)
+	}
+	return ok, nil
+}

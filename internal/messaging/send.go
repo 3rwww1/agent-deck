@@ -109,9 +109,13 @@ func Send(ctx context.Context, env *SendEnv, req SendRequest) (*SendResult, erro
 	res := &SendResult{Message: m, Receipt: receipt}
 	if failure != nil {
 		if task != nil {
-			res.Task, err = failNewTask(env, task.ID, failure.taskReason)
+			moved, err := failNewTask(env, task.ID, failure.taskReason)
 			if err != nil {
 				return nil, errors.Join(err, receiptErr)
+			}
+			res.Task = moved.Task
+			if moved.Applied {
+				notifyAfterCommit(ctx, env.notifyEnv(), task.ID, moved.Seq)
 			}
 		}
 		failed := &Error{Code: CodeIntakeFailed, Message: fmt.Sprintf("delivering to %s: %s", c.target.ID, failure.message), Data: res}
@@ -326,13 +330,17 @@ func ledgerState(r intake.Receipt) string {
 
 // failNewTask fails the Task this send created, only on the seq its insert
 // wrote, so a state the Agent session reported in between stands.
-func failNewTask(env *SendEnv, taskID, reason string) (*statedb.TaskRow, error) {
+func failNewTask(env *SendEnv, taskID, reason string) (*TransitionResult, error) {
 	var created int64
 	res, err := Transition(env.DB, taskID, "failed", TransitionOpts{Reason: reason, ExpectSeq: &created, Now: env.Now, NewID: env.NewID})
 	if err != nil {
 		return nil, fmt.Errorf("failing task %s after its delivery failed: %w", taskID, err)
 	}
-	return res.Task, nil
+	return res, nil
+}
+
+func (env *SendEnv) notifyEnv() *NotifyEnv {
+	return &NotifyEnv{DB: env.DB, Resolve: env.Resolve, Running: env.Running, Intake: env.Intake, Now: env.Now}
 }
 
 // resumeReplyTask moves an input_required Task back to working once its reply
