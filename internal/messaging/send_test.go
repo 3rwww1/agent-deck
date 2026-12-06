@@ -396,11 +396,12 @@ func TestSend_FailedStartFailsTheNewTaskAndNamesTheCause(t *testing.T) {
 	if !strings.Contains(err.Error(), "tmux new-session refused") {
 		t.Fatalf("error %q does not name the start failure", err)
 	}
-	if f.adapter.count() != 0 {
-		t.Fatalf("delivered %d times after a failed start", f.adapter.count())
-	}
 	if res.Task == nil || res.Task.State != "failed" || res.Task.StateReason != "agent session did not start" {
 		t.Fatalf("task %+v; want failed with the start reason", res.Task)
+	}
+	notice := stateNoticeForClient(res.Task.ID, "failed", "agent session did not start")
+	if f.adapter.count() != 1 || f.adapter.delivered[0] != notice {
+		t.Fatalf("delivered %q after a failed start; want only the client notice", f.adapter.delivered)
 	}
 }
 
