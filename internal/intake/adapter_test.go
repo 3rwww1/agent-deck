@@ -17,6 +17,13 @@ func pinOpenCodeQueue(t *testing.T, supported bool) {
 	t.Cleanup(func() { openCodeQueueSupported = prev })
 }
 
+func pinCodexQueue(t *testing.T, supported bool) {
+	t.Helper()
+	prev := codexQueueSupported
+	codexQueueSupported = func(*session.Instance) bool { return supported }
+	t.Cleanup(func() { codexQueueSupported = prev })
+}
+
 func TestFor(t *testing.T) {
 	for _, tc := range []struct {
 		name, tool string
@@ -26,12 +33,14 @@ func TestFor(t *testing.T) {
 		{"claude", "claude", false, "claude"},
 		{"opencode-2", "opencode", true, "opencode"},
 		{"opencode-1", "opencode", false, ""},
-		{"codex", "codex", false, "codex"},
+		{"codex", "codex", true, "codex"},
+		{"codex-without-queue", "codex", false, ""},
 		{"shell", "shell", true, ""},
 		{"pi", "pi", true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			pinOpenCodeQueue(t, tc.queue)
+			pinCodexQueue(t, tc.queue)
 			a, ok := For(&session.Instance{ID: "s-1", Tool: tc.tool})
 			got := ""
 			switch a.(type) {
