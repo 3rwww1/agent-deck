@@ -6,16 +6,20 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/comms"
 	"github.com/asheshgoplani/agent-deck/internal/intake"
+	"github.com/asheshgoplani/agent-deck/internal/logging"
 	"github.com/asheshgoplani/agent-deck/internal/session"
 	"github.com/asheshgoplani/agent-deck/internal/statedb"
 )
 
 // MaxMessageBytes caps the UTF-8 size of a Message's text.
 const MaxMessageBytes = 64 << 10
+
+var messagingLog = logging.ForComponent(logging.CompMessaging)
 
 // startWait bounds the start of a stopped target under --start-if-stopped.
 const startWait = 60 * time.Second
@@ -39,7 +43,7 @@ type Sender struct {
 	Profile    string
 }
 
-// SendEnv is what Send reads and calls besides the store. Resolve returns an
+// SendEnv is the store and the seams Send calls. Resolve returns an
 // *Error with CodeNotFound or CodeAmbiguous when the target names no single session.
 type SendEnv struct {
 	DB                *statedb.StateDB
@@ -93,22 +97,31 @@ func Send(ctx context.Context, env *SendEnv, req SendRequest) (*SendResult, erro
 	via := "intake"
 	session.SpoolCommsSend(from, c.target.ID, req.Text, via, m.ID)
 
-	receipt, failReason := deliver(ctx, env, c, req.Text)
-	if err := env.DB.UpdateMessageReceipt(m.ID, receipt.State, receipt.Detail, env.Now()); err != nil {
-		return nil, fmt.Errorf("recording the receipt of message %s: %w", m.ID, err)
-	}
+	receipt, failure := deliver(ctx, env, c, req.Text)
 	m.Receipt, m.ReceiptDetail = receipt.State, receipt.Detail
+	// A lost receipt write never undoes a delivery or leaves a new Task open.
+	receiptErr := env.DB.UpdateMessageReceipt(m.ID, receipt.State, receipt.Detail, env.Now())
+	if receiptErr != nil {
+		receiptErr = fmt.Errorf("recording the receipt of message %s: %w", m.ID, receiptErr)
+	}
 	session.SpoolCommsDelivery(from, c.target.ID, m.ID, ledgerState(receipt), via, receipt.Detail, false)
 
 	res := &SendResult{Message: m, Receipt: receipt}
-	if failReason != "" {
+	if failure != nil {
 		if task != nil {
-			res.Task, err = failNewTask(env, task.ID, failReason)
+			res.Task, err = failNewTask(env, task.ID, failure.taskReason)
 			if err != nil {
-				return nil, err
+				return nil, errors.Join(err, receiptErr)
 			}
 		}
-		return nil, &Error{Code: CodeIntakeFailed, Message: fmt.Sprintf("delivering to %s: %s", c.target.ID, failReason), Data: res}
+		failed := &Error{Code: CodeIntakeFailed, Message: fmt.Sprintf("delivering to %s: %s", c.target.ID, failure.message), Data: res}
+		if receiptErr != nil {
+			return nil, errors.Join(failed, receiptErr)
+		}
+		return nil, failed
+	}
+	if receiptErr != nil {
+		messagingLog.Warn("message_receipt_write_failed", slog.String("message_id", m.ID), slog.String("error", receiptErr.Error()))
 	}
 	switch {
 	case task != nil:
@@ -128,7 +141,7 @@ func checkSend(env *SendEnv, req SendRequest, now time.Time) (*checkedSend, erro
 		return nil, errorf(CodeInvalidInput, "message text is empty")
 	}
 	if n := len(req.Text); n > MaxMessageBytes {
-		return nil, errorf(CodeMessageTooLarge, "message text is %d bytes, past the %d byte limit", n, MaxMessageBytes)
+		return nil, errorf(CodeMessageTooLarge, "message text is %d bytes, past the %d byte limit: write it to a file and send its path", n, MaxMessageBytes)
 	}
 	if req.TaskID != "" && (req.ETA != "" || req.PushCmd != "") {
 		return nil, errorf(CodeInvalidInput, "--task cannot be combined with --eta or --push-cmd")
@@ -164,7 +177,7 @@ func checkSend(env *SendEnv, req SendRequest, now time.Time) (*checkedSend, erro
 	}
 	c.running = env.Running(c.target)
 	if !c.running && !req.StartIfStopped {
-		return nil, errorf(CodeSessionStopped, "session stopped: pass --start-if-stopped to start %s first", c.target.ID)
+		return nil, errorf(CodeSessionStopped, "session stopped")
 	}
 	return c, nil
 }
@@ -272,20 +285,27 @@ func sendRows(env *SendEnv, req SendRequest, c *checkedSend, from string, now ti
 	return m, task, targets, nil
 }
 
+// deliveryFailure keeps the contract's fixed Task reason apart from the cause shown to the caller.
+type deliveryFailure struct {
+	taskReason string
+	message    string
+}
+
 // deliver starts the target when it is stopped, then hands the text to its
-// Native intake once. failReason is the Task reason of a failure, empty on success.
-func deliver(ctx context.Context, env *SendEnv, c *checkedSend, text string) (intake.Receipt, string) {
+// Native intake once. The failure is nil on success.
+func deliver(ctx context.Context, env *SendEnv, c *checkedSend, text string) (intake.Receipt, *deliveryFailure) {
 	if !c.running {
 		startCtx, cancel := context.WithTimeout(ctx, startWait)
 		err := env.Start(startCtx, c.target)
 		cancel()
 		if err != nil {
-			return intake.Receipt{State: comms.ReceiptFailed, Detail: err.Error()}, "agent session did not start"
+			const reason = "agent session did not start"
+			return intake.Receipt{State: comms.ReceiptFailed, Detail: err.Error()}, &deliveryFailure{taskReason: reason, message: reason + ": " + err.Error()}
 		}
 	}
-	receipt, err := c.adapter.Deliver(ctx, c.target, text)
+	receipt, err := intake.DeliverVia(ctx, c.adapter, c.target, text)
 	if err == nil && receipt.State != comms.ReceiptFailed {
-		return receipt, ""
+		return receipt, nil
 	}
 	if receipt.State != comms.ReceiptFailed {
 		receipt = intake.Receipt{State: comms.ReceiptFailed, Detail: err.Error()}
@@ -293,7 +313,8 @@ func deliver(ctx context.Context, env *SendEnv, c *checkedSend, text string) (in
 	if receipt.Detail == "" && err != nil {
 		receipt.Detail = err.Error()
 	}
-	return receipt, "delivery failed: " + receipt.Detail
+	reason := "delivery failed: " + receipt.Detail
+	return receipt, &deliveryFailure{taskReason: reason, message: reason}
 }
 
 func ledgerState(r intake.Receipt) string {

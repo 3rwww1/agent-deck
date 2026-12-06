@@ -19,6 +19,11 @@ func Deliver(ctx context.Context, inst *session.Instance, text string) (Receipt,
 	if !ok {
 		return failed(ErrNoAdapter), ErrNoAdapter
 	}
+	return DeliverVia(ctx, a, inst, text)
+}
+
+// DeliverVia is Deliver through an adapter the caller already resolved.
+func DeliverVia(ctx context.Context, a Adapter, inst *session.Instance, text string) (Receipt, error) {
 	return deliverWithin(ctx, a, inst, text, DeliverTimeout)
 }
 
