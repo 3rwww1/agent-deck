@@ -31,6 +31,7 @@ func codexStub(t *testing.T, body string) (bin, dir string) {
 func stubCodexAdapter(t *testing.T, bin string, extraEnv ...string) *codexAdapter {
 	t.Helper()
 	return &codexAdapter{
+		liveThread: func(*session.Instance) string { return "019a-thread" },
 		command: func(inst *session.Instance) (string, []string, error) {
 			if _, err := session.AcquireSendLock(inst.ID, time.Nanosecond); !errors.Is(err, session.ErrConfigLockBusy) {
 				t.Errorf("send lock free while building the codex queue call: %v", err)
@@ -74,16 +75,42 @@ func TestCodexDeliver_NonZeroExitFails(t *testing.T) {
 	}
 }
 
-func TestCodexDeliver_UnknownThreadRunsNothing(t *testing.T) {
-	bin, dir := codexStub(t, "exit 0")
-	inst := codexInst()
-	inst.CodexSessionID = ""
-	r, err := stubCodexAdapter(t, bin).Deliver(context.Background(), inst, "hi")
+func TestCodexDeliver_RunsNothingUnlessTheLiveTUIOwnsTheStoredThread(t *testing.T) {
+	for _, tc := range []struct{ name, stored, live string }{
+		{"no-stored-thread", "", "019a-thread"},
+		{"no-live-tui", "019a-thread", ""},
+		{"thread-moved", "019a-thread", "019b-after-new"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			bin, dir := codexStub(t, "exit 0")
+			inst := codexInst()
+			inst.CodexSessionID = tc.stored
+			a := stubCodexAdapter(t, bin)
+			a.liveThread = func(*session.Instance) string { return tc.live }
+			r, err := a.Deliver(context.Background(), inst, "hi")
+			if err == nil || r.State != comms.ReceiptFailed {
+				t.Fatalf("Deliver = %+v, %v; want failed", r, err)
+			}
+			if _, statErr := os.Stat(filepath.Join(dir, "argv")); !errors.Is(statErr, os.ErrNotExist) {
+				t.Fatalf("codex queue ran: %v", statErr)
+			}
+		})
+	}
+}
+
+func TestCodexDeliver_DetailIsTheLastStderrLineWithoutTheMessage(t *testing.T) {
+	text := "deploy key is in vault/prod please rotate"
+	bin, _ := codexStub(t, "i=0; while [ $i -lt 500 ]; do echo \"backtrace frame $i\" >&2; i=$((i+1)); done\n"+
+		"echo \"error: invalid value '$3' for '--message <TEXT>'\" >&2\nexit 2")
+	r, err := stubCodexAdapter(t, bin).Deliver(context.Background(), codexInst(), text)
 	if err == nil || r.State != comms.ReceiptFailed {
 		t.Fatalf("Deliver = %+v, %v; want failed", r, err)
 	}
-	if _, statErr := os.Stat(filepath.Join(dir, "argv")); !errors.Is(statErr, os.ErrNotExist) {
-		t.Fatalf("codex queue ran for a session with no thread: %v", statErr)
+	if strings.Contains(r.Detail, "vault/prod") || strings.Contains(r.Detail, "backtrace frame") {
+		t.Fatalf("Detail keeps the message text or earlier stderr: %q", r.Detail)
+	}
+	if !strings.Contains(r.Detail, "error: invalid value") || len(r.Detail) > 512 {
+		t.Fatalf("Detail = %q (%d bytes); want the last stderr line, bounded", r.Detail, len(r.Detail))
 	}
 }
 
@@ -133,16 +160,17 @@ func TestCodexDeliver_DeadlineKillsTheWholeGroup(t *testing.T) {
 	requireChildGone(t, filepath.Join(dir, "child.pid"))
 }
 
-func TestCodexReady_NeedsTheThread(t *testing.T) {
+func TestCodexReady_FollowsTheLiveTUI(t *testing.T) {
 	a := stubCodexAdapter(t, "codex")
 	a.command = func(*session.Instance) (string, []string, error) { return "codex", nil, nil }
-	if err := a.Ready(context.Background(), codexInst()); err != nil {
-		t.Fatalf("Ready with a thread = %v", err)
+	live := ""
+	a.liveThread = func(*session.Instance) string { return live }
+	if err := a.Ready(context.Background(), codexInst()); err == nil {
+		t.Fatal("Ready before the TUI owns the thread = nil")
 	}
-	inst := codexInst()
-	inst.CodexSessionID = ""
-	if err := a.Ready(context.Background(), inst); err == nil {
-		t.Fatal("Ready with no thread = nil")
+	live = "019a-thread"
+	if err := a.Ready(context.Background(), codexInst()); err != nil {
+		t.Fatalf("Ready once the TUI owns the thread = %v", err)
 	}
 	cause := errors.New("remote session")
 	a.command = func(*session.Instance) (string, []string, error) { return "", nil, cause }

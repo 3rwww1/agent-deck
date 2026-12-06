@@ -272,6 +272,7 @@ func runTestMain(m *testing.M) int {
 	// a test's command, and stub opencode binaries on PATH are never exec'd
 	// with --version. Version-specific tests set their own answer.
 	probeOpenCodeMajorVersion = func(*Instance) (int, bool) { return 0, false }
+	probeCodexQueue = func(*Instance) bool { return false }
 
 	// The service guard's skew check compares the CLI's --version answer. Same
 	// pin, same reason: no test execs the host's opencode.

@@ -36,7 +36,10 @@ var (
 	ErrNotReady = errors.New("native intake not ready")
 )
 
-var openCodeQueueSupported = (*session.Instance).SupportsOpenCodeQueue
+var (
+	openCodeQueueSupported = (*session.Instance).SupportsOpenCodeQueue
+	codexQueueSupported    = session.SupportsCodexQueue
+)
 
 // For returns the native intake of inst's tool, or false when it has none.
 func For(inst *session.Instance) (Adapter, bool) {
@@ -47,10 +50,8 @@ func For(inst *session.Instance) (Adapter, bool) {
 		return newClaudeAdapter(), true
 	case inst.Tool == "opencode" && openCodeQueueSupported(inst):
 		return newOpenCodeAdapter(), true
-	case session.IsCodexCompatible(inst.Tool):
-		if _, _, err := session.CodexQueueCommand(inst); err == nil {
-			return newCodexAdapter(), true
-		}
+	case session.IsCodexCompatible(inst.Tool) && codexQueueSupported(inst):
+		return newCodexAdapter(), true
 	}
 	return nil, false
 }

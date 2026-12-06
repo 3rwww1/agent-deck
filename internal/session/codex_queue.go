@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"sync"
 )
 
 // CodexQueueCommand returns the binary and extra environment for running
@@ -22,17 +23,44 @@ func CodexQueueCommand(inst *Instance) (string, []string, error) {
 	}
 	command := inst.resolveCodexCommand(inst.Command)
 	env := probeEnvFromCommand(command)
-	if home := inst.getCodexHomeDir(); home != "" && !hasEnvKey(env, "CODEX_HOME") {
-		env = append(env, "CODEX_HOME="+home)
+	if _, set := envValueOf(env, "CODEX_HOME"); !set {
+		if home := inst.getCodexHomeDir(); home != "" {
+			env = append(env, "CODEX_HOME="+home)
+		}
 	}
 	return probeBinaryFromCommand(command, "codex"), env, nil
 }
 
-func hasEnvKey(env []string, key string) bool {
-	for _, kv := range env {
-		if strings.HasPrefix(kv, key+"=") {
-			return true
-		}
+// SupportsCodexQueue reports whether inst's Codex binary on this host has the
+// `queue` subcommand.
+func SupportsCodexQueue(inst *Instance) bool { return probeCodexQueue(inst) }
+
+// probeCodexQueue is a var so TestMain can keep a developer's own codex from
+// being exec'd.
+var probeCodexQueue = probeInstalledCodexQueue
+
+// codexQueueMemo maps modelProbeKey -> true for binaries whose help lists
+// `queue --thread --message`. Misses are not kept, so an upgrade is seen at once.
+var codexQueueMemo sync.Map
+
+// probeInstalledCodexQueue reads `queue --help` rather than the version: a
+// Codex without the subcommand takes "queue" as a prompt and still exits 0.
+func probeInstalledCodexQueue(inst *Instance) bool {
+	bin, env, err := CodexQueueCommand(inst)
+	if err != nil {
+		return false
 	}
-	return false
+	key, err := modelProbeBinaryKey(bin)
+	if err != nil {
+		return false
+	}
+	if _, ok := codexQueueMemo.Load(key); ok {
+		return true
+	}
+	out, err := runModelProbeCommandIn(modelProbeTimeout, "", env, key.Path, "queue", "--help")
+	if err != nil || !strings.Contains(string(out), "--thread") || !strings.Contains(string(out), "--message") {
+		return false
+	}
+	codexQueueMemo.Store(key, true)
+	return true
 }
