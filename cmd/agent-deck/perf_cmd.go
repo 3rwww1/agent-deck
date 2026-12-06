@@ -37,6 +37,8 @@ var cliTimedSubcommands = map[string][]string{
 	"telemetry": {"status", "on", "off", "enable", "disable", "preview", "show-last", "reset-id"},
 	"inbox":     {"drain", "export", "writer-status"},
 	"msg":       {"read", "peek", "ack", "export", "stats"},
+	"message":   {"send"},
+	"task":      {"get", "working", "complete", "fail"},
 	"accounts":  {"list", "switch"},
 	"connect":   {"list", "revoke", "audit", "serve", "test"},
 }
