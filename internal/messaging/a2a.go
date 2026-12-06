@@ -8,7 +8,7 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/statedb"
 )
 
-// A2APart is one A2A Part; phase 1 writes text parts only.
+// A2APart is one text Part of a Message; Artifact parts pass through as stored JSON.
 type A2APart struct {
 	Text string `json:"text"`
 }
@@ -30,7 +30,7 @@ type A2AArtifact struct {
 	Parts      json.RawMessage `json:"parts"`
 }
 
-// A2ATaskStatus is an A2A TaskStatus.
+// A2ATaskStatus is a Task's status; Message is set only for input_required.
 type A2ATaskStatus struct {
 	State     string      `json:"state"`
 	Message   *A2AMessage `json:"message,omitempty"`
@@ -116,9 +116,11 @@ func A2AState(state string) (string, error) {
 	return "", fmt.Errorf("task state %q has no A2A name", state)
 }
 
-func a2aTime(t time.Time) string { return t.UTC().Format(time.RFC3339) }
+// a2aTime keeps the milliseconds the store holds and drops a zero fraction.
+func a2aTime(t time.Time) string { return t.UTC().Format(time.RFC3339Nano) }
 
-// EncodeMessage renders a stored Message as an A2A Message.
+// EncodeMessage renders a stored Message as an A2A Message, refusing an
+// extension that is not a JSON object.
 func EncodeMessage(m *statedb.MessageRow) (A2AMessage, error) {
 	role, ok := a2aRoles[m.Role]
 	if !ok {
@@ -128,6 +130,9 @@ func EncodeMessage(m *statedb.MessageRow) (A2AMessage, error) {
 	if len(m.ExtJSON) > 0 {
 		if err := json.Unmarshal(m.ExtJSON, &ext); err != nil {
 			return A2AMessage{}, fmt.Errorf("decoding the extension of message %s: %w", m.ID, err)
+		}
+		if ext == nil {
+			ext = map[string]json.RawMessage{}
 		}
 	}
 	if m.FromSession != "" {
@@ -154,7 +159,8 @@ func EncodeMessage(m *statedb.MessageRow) (A2AMessage, error) {
 	return out, nil
 }
 
-// EncodeArtifact renders a stored Artifact as an A2A Artifact.
+// EncodeArtifact renders a stored Artifact as an A2A Artifact, refusing parts
+// that are not a JSON array.
 func EncodeArtifact(a *statedb.TaskArtifactRow) (A2AArtifact, error) {
 	var parts []json.RawMessage
 	if err := json.Unmarshal(a.PartsJSON, &parts); err != nil {

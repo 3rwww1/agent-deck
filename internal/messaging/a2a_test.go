@@ -81,6 +81,27 @@ func TestEncodeMessage_CreatingMessageHasNoTaskIDAndAgentRoleMaps(t *testing.T) 
 	requireJSON(t, got, `{"messageId": "01Q", "contextId": "01C", "role": "ROLE_AGENT", "parts": [{"text": "Which branch?"}]}`)
 }
 
+func TestEncodeMessage_NullExtensionWithASender(t *testing.T) {
+	got, err := EncodeMessage(&statedb.MessageRow{ID: "01M", Role: statedb.MessageRoleUser, FromSession: "e5f6a7b8-1789960000", ContextID: "01C", Text: "x", ExtJSON: []byte(`null`)})
+	if err != nil {
+		t.Fatalf("EncodeMessage: %v", err)
+	}
+	requireJSON(t, got, `{"messageId": "01M", "contextId": "01C", "role": "ROLE_USER", "parts": [{"text": "x"}],
+		"metadata": {"agent-deck": {"fromSession": "e5f6a7b8-1789960000"}}}`)
+}
+
+func TestEncodeTask_KeepsTheStoredMilliseconds(t *testing.T) {
+	v := inputRequiredTask()
+	v.Task.UpdatedAt = t0.Add(250 * time.Millisecond)
+	got, err := EncodeTask(v, t0)
+	if err != nil {
+		t.Fatalf("EncodeTask: %v", err)
+	}
+	if got.Status.Timestamp != "2026-12-01T10:15:00.25Z" {
+		t.Fatalf("status.timestamp = %q; want the milliseconds kept", got.Status.Timestamp)
+	}
+}
+
 func TestEncodeMessage_RefusesWhatA2ACannotCarry(t *testing.T) {
 	for name, m := range map[string]*statedb.MessageRow{
 		"role":     {ID: "01M", Role: "system", Text: "x"},
