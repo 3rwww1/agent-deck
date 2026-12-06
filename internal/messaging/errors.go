@@ -5,7 +5,7 @@ import (
 	"fmt"
 )
 
-// Error codes the message and task commands print, from contracts/cli.md.
+// Error codes of contracts/cli.md; TASK_CONTENDED and ARTIFACTS_TOO_LARGE are typed errors instead.
 const (
 	CodeInvalidInput       = "INVALID_INPUT"
 	CodeNotFound           = "NOT_FOUND"

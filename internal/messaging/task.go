@@ -37,7 +37,7 @@ type TransitionResult struct {
 // maxTransitionRetries is how many times a move that lost the compare-and-set is tried again.
 const maxTransitionRetries = 5
 
-// afterTaskRead runs after every read of the Task, so a test can change it in between.
+// afterTaskRead runs after each read a move is checked against, so a test can change the Task in between.
 var afterTaskRead func(taskID string)
 
 var allowedMoves = map[string]map[string]bool{
@@ -176,7 +176,6 @@ func notice(t *statedb.TaskRow, recipient, text string, now time.Time, newID fun
 	}}, nil
 }
 
-// cancelNoticeForAgent is the text that tells an Agent session its Task was canceled.
 func cancelNoticeForAgent(taskID string) string {
 	return fmt.Sprintf("agent-deck: task %s was canceled, stop working on it (agent-deck task get %s)", taskID, taskID)
 }
@@ -195,7 +194,6 @@ type ArtifactSpec struct {
 	Value string
 }
 
-// Artifact flag kinds.
 const (
 	ArtifactFile = "file"
 	ArtifactLink = "link"
