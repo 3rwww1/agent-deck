@@ -5,6 +5,7 @@ import (
 	"errors"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/asheshgoplani/agent-deck/internal/comms"
 	"github.com/asheshgoplani/agent-deck/internal/intake"
@@ -21,6 +22,7 @@ type sendFixture struct {
 	daemon   bool
 	adapter  *fakeAdapter
 	starts   []string
+	startErr error
 	sender   Sender
 }
 
@@ -74,6 +76,9 @@ func (f *sendFixture) env() *SendEnv {
 		Running: func(inst *session.Instance) bool { return f.running[inst.ID] },
 		Start: func(_ context.Context, inst *session.Instance) error {
 			f.starts = append(f.starts, inst.ID)
+			if f.startErr != nil {
+				return f.startErr
+			}
 			f.running[inst.ID] = true
 			return nil
 		},
@@ -355,4 +360,74 @@ func TestSend_LedgerOffSpoolsNothingAndStillStores(t *testing.T) {
 	if _, err := f.store.db.GetMessage(res.Message.ID); err != nil {
 		t.Fatalf("message not stored: %v", err)
 	}
+}
+
+func TestSend_RefusalTextsAreTheContractOnes(t *testing.T) {
+	f := newSendFixture(t)
+	_, err := Send(context.Background(), f.env(), SendRequest{Target: "stopped-1", Text: "x"})
+	if CodeOf(err) != CodeSessionStopped || err.Error() != "session stopped" {
+		t.Fatalf("stopped refusal = %v (code %q); want exactly %q", err, CodeOf(err), "session stopped")
+	}
+	_, err = Send(context.Background(), f.env(), SendRequest{Target: "agent-1", Text: strings.Repeat("a", MaxMessageBytes+1)})
+	if CodeOf(err) != CodeMessageTooLarge || !strings.Contains(err.Error(), "write it to a file and send its path") {
+		t.Fatalf("too large refusal = %v; want the file hint", err)
+	}
+}
+
+func TestSend_DeliveryRunsUnderTheIntakeDeadline(t *testing.T) {
+	f := newSendFixture(t)
+	before := time.Now()
+	if _, err := Send(context.Background(), f.env(), SendRequest{Target: "agent-1", Text: "hello"}); err != nil {
+		t.Fatalf("Send: %v", err)
+	}
+	if !f.adapter.bounded {
+		t.Fatal("Deliver ran with no deadline")
+	}
+	if limit := before.Add(intake.DeliverTimeout); f.adapter.deadline.After(limit.Add(time.Second)) {
+		t.Fatalf("Deliver deadline %s; want within %s of the send", f.adapter.deadline, intake.DeliverTimeout)
+	}
+}
+
+func TestSend_FailedStartFailsTheNewTaskAndNamesTheCause(t *testing.T) {
+	f := newSendFixture(t)
+	f.startErr = errors.New("tmux new-session refused")
+	_, err := Send(context.Background(), f.env(), SendRequest{Target: "stopped-1", Text: "run it", ExpectResult: true, StartIfStopped: true})
+	res := intakeFailure(t, err)
+	if !strings.Contains(err.Error(), "tmux new-session refused") {
+		t.Fatalf("error %q does not name the start failure", err)
+	}
+	if f.adapter.count() != 0 {
+		t.Fatalf("delivered %d times after a failed start", f.adapter.count())
+	}
+	if res.Task == nil || res.Task.State != "failed" || res.Task.StateReason != "agent session did not start" {
+		t.Fatalf("task %+v; want failed with the start reason", res.Task)
+	}
+}
+
+func TestSend_ReceiptWriteFailureStillSettlesTheSend(t *testing.T) {
+	t.Run("failed-delivery", func(t *testing.T) {
+		f := newSendFixture(t)
+		f.adapter = failedDelivery("socket gone")
+		f.store.refuseReceiptWrites(t)
+		_, err := Send(context.Background(), f.env(), SendRequest{Target: "agent-1", Text: "run it", ExpectResult: true})
+		intakeFailure(t, err)
+		if !strings.Contains(err.Error(), "receipt") {
+			t.Fatalf("error %q does not name the receipt write", err)
+		}
+		ids := f.store.taskIDs(t)
+		if len(ids) != 1 || f.store.task(t, ids[0]).State != "failed" {
+			t.Fatalf("tasks %v; want the new Task failed", ids)
+		}
+	})
+	t.Run("accepted-delivery", func(t *testing.T) {
+		f := newSendFixture(t)
+		f.store.refuseReceiptWrites(t)
+		res, err := Send(context.Background(), f.env(), SendRequest{Target: "agent-1", Text: "run it", ExpectResult: true})
+		if err != nil {
+			t.Fatalf("Send of a delivered Message = %v; want success", err)
+		}
+		if res.Task == nil || res.Receipt.State != comms.ReceiptTransportAccepted || f.adapter.count() != 1 {
+			t.Fatalf("result %+v after one delivery", res)
+		}
+	})
 }

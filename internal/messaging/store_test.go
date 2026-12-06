@@ -19,8 +19,9 @@ import (
 
 // testStore is a migrated state.db plus a second connection the test counts rows through.
 type testStore struct {
-	db  *statedb.StateDB
-	raw *sql.DB
+	db   *statedb.StateDB
+	raw  *sql.DB
+	path string
 }
 
 func newTestStore(t *testing.T) *testStore {
@@ -41,7 +42,7 @@ func newTestStore(t *testing.T) *testStore {
 		_ = raw.Close()
 		_ = db.Close()
 	})
-	return &testStore{db: db, raw: raw}
+	return &testStore{db: db, raw: raw, path: path}
 }
 
 func (s *testStore) count(t *testing.T, table string) int {
@@ -128,6 +129,19 @@ func (s *testStore) task(t *testing.T, id string) *statedb.TaskRow {
 	return got
 }
 
+// refuseReceiptWrites makes every later receipt update on messages fail.
+func (s *testStore) refuseReceiptWrites(t *testing.T) {
+	t.Helper()
+	rw, err := sql.Open("sqlite", "file:"+s.path)
+	if err != nil {
+		t.Fatalf("open a writer on state.db: %v", err)
+	}
+	defer rw.Close()
+	if _, err := rw.Exec(`CREATE TRIGGER refuse_receipt BEFORE UPDATE OF receipt ON messages BEGIN SELECT RAISE(ABORT, 'receipt write refused'); END`); err != nil {
+		t.Fatalf("add the receipt trigger: %v", err)
+	}
+}
+
 func idGen(prefix string) func() string {
 	var mu sync.Mutex
 	n := 0
@@ -147,15 +161,18 @@ type fakeAdapter struct {
 	delivered []string
 	receipt   intake.Receipt
 	before    func()
+	deadline  time.Time
+	bounded   bool
 }
 
 func (f *fakeAdapter) Ready(context.Context, *session.Instance) error { return nil }
 
-func (f *fakeAdapter) Deliver(_ context.Context, _ *session.Instance, text string) (intake.Receipt, error) {
+func (f *fakeAdapter) Deliver(ctx context.Context, _ *session.Instance, text string) (intake.Receipt, error) {
 	if f.before != nil {
 		f.before()
 	}
 	f.mu.Lock()
+	f.deadline, f.bounded = ctx.Deadline()
 	f.delivered = append(f.delivered, text)
 	f.mu.Unlock()
 	if f.receipt.State == comms.ReceiptFailed {
