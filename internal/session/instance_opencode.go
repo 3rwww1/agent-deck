@@ -59,6 +59,9 @@ func (i *Instance) DetectOpenCodeSession() {
 	i.detectOpenCodeSessionAsync()
 }
 
+// Swapped by tests: the detection outlives a test and races its cleanup.
+var startOpenCodeDetectionAfterRestart = func(i *Instance) { go i.detectOpenCodeSessionAsync() }
+
 // detectOpenCodeSessionAsync detects the OpenCode session ID after startup
 // OpenCode generates session IDs internally (format: ses_XXXXX)
 // We query the managed OpenCode HTTP server (or the bounded compatibility CLI
@@ -179,6 +182,7 @@ func (i *Instance) setOpenCodeSessionLocked(sessionID string) {
 	i.OpenCodeSessionID = sessionID
 	i.OpenCodeDetectedAt = time.Now()
 	i.OpenCodeStartedAt = 0
+	i.openCodeSessionIDCleared = false
 }
 
 func (i *Instance) syncOpenCodeSessionEnvironment(tmuxSession *tmux.Session, sessionID string) {
@@ -946,9 +950,9 @@ func openCodeModelRef(model string) (map[string]string, error) {
 	return ref, nil
 }
 
-// runOpenCodeServiceCall runs one `opencode api <operation>` request with the
-// resolved opencode binary against the 2.x shared service for sessionID and
-// returns its stdout. An empty body sends no request body.
+// runOpenCodeServiceCall sends one 2.x `opencode api <operation>` request for
+// sessionID, straight to the healthy shared service when the guard holds one,
+// and returns the response body. An empty body sends no request body.
 func runOpenCodeServiceCall(binary, workDir, operation, sessionID, body string) ([]byte, error) {
 	return runOpenCodeServiceCallContext(context.Background(), binary, workDir, operation, sessionID, body)
 }
@@ -958,22 +962,30 @@ func runOpenCodeServiceCallContext(ctx context.Context, binary, workDir, operati
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 
+	if route, ok := openCodeServiceRoutes[operation]; ok {
+		path := fmt.Sprintf(route.path, url.PathEscape(sessionID))
+		if output, served, err := callOpenCodeService(ctx, binary, route.method, path, body); served {
+			return output, err
+		}
+	}
+	// A standalone call during a stall runs to its kill timeout and holds its caller that long.
+	if sharedOpenCodeService.stalled() {
+		return nil, errOpenCodeServiceStalled
+	}
 	// #nosec G204 -- binary is the configured opencode resolved by
 	// openCodeLaunchBinary, operation is a constant at every call site,
 	// sessionID passed a shell-safe identifier check, and the JSON body is
 	// passed as a single argv element.
-	args := []string{"api", operation}
+	args := []string{operation}
 	if sessionID != "" {
 		args = append(args, "--param", "sessionID="+sessionID)
 	}
 	if body != "" {
 		args = append(args, "-d", body)
 	}
-	inst := &Instance{Command: binary}
-	cmd, err := inst.openCodeCLICommand(ctx, workDir, args...)
-	if err != nil {
-		return nil, err
-	}
+	cmd := openCodeAPICommand(ctx, binary, args...)
+	cmd.Dir = workDir
+	cmd.WaitDelay = 500 * time.Millisecond
 	output, err := cmd.Output()
 	if err != nil {
 		var exitErr *exec.ExitError
@@ -1045,6 +1057,12 @@ func (i *Instance) CreateForkedOpenCodeInstanceWithOptionsAndWorkDir(
 		if err := forked.SetOpenCodeOptions(childOpts); err != nil {
 			sessionLog.Warn("set_opencode_options_failed", slog.String("error", err.Error()))
 		}
+	}
+	if childID != "" {
+		launcher := quoteOpenCodeArg(forked.openCodeForkBinary())
+		cmd = fmt.Sprintf("cd %s && { %s%s -s %s; }", shellescape.Quote(workDir), forked.openCodeV2SessionEnvExports(),
+			forked.attachOpenCodeSessionToSharedService(launcher, shellescape.Quote(childID), false), shellescape.Quote(childID))
+		forked.ForkStartCommand = cmd
 	}
 
 	return forked, cmd, nil

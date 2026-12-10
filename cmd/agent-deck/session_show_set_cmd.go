@@ -510,6 +510,7 @@ func handleSessionSet(profile string, args []string) {
 		fmt.Println("  claude-session-id  Claude conversation ID")
 		fmt.Println("  favorite           Favourite flag: true or false (favorite in list/show --json)")
 		fmt.Println("  gemini-session-id  Gemini conversation ID")
+		fmt.Println("  opencode-session-id OpenCode session ID (empty clears it; refused if another session holds it)")
 		fmt.Println("  antigravity-session-id  Antigravity CLI conversation ID (empty clears and starts fresh)")
 		fmt.Println("  tool-session-id    Custom [tools.*] conversation ID (for resume_flag after reboot)")
 		fmt.Println("  account            Named account slot (#924) — resolves via [profiles.<account>.claude].config_dir; restart required")
@@ -650,11 +651,21 @@ func handleSessionSet(profile string, args []string) {
 			out.Error(msg, code)
 			exitCLI(1)
 		}
+		if err := session.CheckUniquePath(instances, inst, inst.GroupPath, value); err != nil {
+			out.Error(err.Error(), ErrCodeAlreadyExists)
+			exitCLI(1)
+		}
 	}
 	// #2683: an archived record holding this Claude id wins the duplicate-id
 	// guard on save, so the set would print success and then revert.
 	if field == session.FieldClaudeSessionID {
 		if msg, code := checkArchivedClaudeIDConflict(instances, inst, value); msg != "" {
+			out.Error(msg, code)
+			exitCLI(1)
+		}
+	}
+	if field == session.FieldOpenCodeSessionID {
+		if msg, code := checkOpenCodeSessionConflict(instances, inst, value); msg != "" {
 			out.Error(msg, code)
 			exitCLI(1)
 		}

@@ -1343,7 +1343,14 @@ func (h *Home) handleEditSessionDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			}
 		}
 		for _, c := range orderedChanges {
-			_, postCommit, err := session.SetField(inst, c.Field, c.Value, nil)
+			var err error
+			if c.Field == session.FieldTitle {
+				err = session.CheckUniquePath(h.instances, inst, inst.GroupPath, c.Value)
+			}
+			var postCommit func()
+			if err == nil {
+				_, postCommit, err = session.SetField(inst, c.Field, c.Value, nil)
+			}
 			if err != nil {
 				h.instancesMu.Unlock()
 				h.editSessionDialog.SetError(err.Error())
@@ -1737,6 +1744,10 @@ func (h *Home) handleGroupDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				// Session == nil) must not reach MoveSessionToGroup or the
 				// item.Session.ID deref below — both panic (#1540).
 				if item.Type == session.ItemTypeSession && item.Session != nil {
+					if err := session.CheckUniquePath(h.groupTree.GetAllInstances(), item.Session, targetGroupPath, item.Session.Title); err != nil {
+						h.setError(err)
+						break
+					}
 					h.groupTree.MoveSessionToGroup(item.Session, targetGroupPath)
 					h.pendingGroupOps = append(h.pendingGroupOps, pendingGroupOp{
 						kind: groupOpMove, sessionID: item.Session.ID, targetPath: targetGroupPath,
@@ -1789,7 +1800,11 @@ func (h *Home) handleGroupDialogKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					if inst := h.getInstanceByID(sessionID); inst != nil {
 						// The CLI's guard: a title another session holds at
 						// the same location is refused, here too.
-						if setErr = session.CheckTitleConflict(h.instances, inst, newName); setErr == nil {
+						setErr = session.CheckTitleConflict(h.instances, inst, newName)
+						if setErr == nil {
+							setErr = session.CheckUniquePath(h.instances, inst, inst.GroupPath, newName)
+						}
+						if setErr == nil {
 							_, postCommit, setErr = session.SetField(inst, session.FieldTitle, newName, nil)
 						}
 						locked = inst.TitleLocked
@@ -1865,8 +1880,9 @@ const maxTransferSize = 500 * 1024 // 500KB max for inter-session transfer
 
 // copySessionOutput returns a tea.Cmd that copies the session's last response to clipboard.
 func (h *Home) copySessionOutput(inst *session.Instance) tea.Cmd {
+	peers := h.snapshotInstances()
 	return func() tea.Msg {
-		content, err := getSessionContent(inst)
+		content, err := getSessionContent(inst, peers)
 		if err != nil {
 			return copyResultMsg{err: err}
 		}
@@ -1885,8 +1901,9 @@ func (h *Home) copySessionOutput(inst *session.Instance) tea.Cmd {
 
 // sendOutputToSession returns a tea.Cmd that sends the source session's output to the target.
 func (h *Home) sendOutputToSession(source, target *session.Instance) tea.Cmd {
+	peers := h.snapshotInstances()
 	return func() tea.Msg {
-		content, err := getSessionContent(source)
+		content, err := getSessionContent(source, peers)
 		if err != nil {
 			return sendOutputResultMsg{
 				targetTitle: target.Title,
@@ -2013,18 +2030,18 @@ func (h *Home) getOtherActiveSessions(excludeID string) []*session.Instance {
 //
 // Falls back to tmux scrollback capture when structured response lookup
 // returns no content.
-func getSessionContent(inst *session.Instance) (string, error) {
+func getSessionContent(inst *session.Instance, peers []*session.Instance) (string, error) {
 	var live string
 	if session.IsClaudeCompatible(inst.Tool) {
 		live = inst.GetSessionIDFromTmux()
 	}
-	return getSessionContentWithLive(inst, live)
+	return getSessionContentWithLive(inst, live, peers)
 }
 
 // getSessionContentWithLive is the testable core: given a live Claude session
 // ID (may be empty), prefer it over any stored ID before reading the last
 // response, then fall back to tmux scrollback.
-func getSessionContentWithLive(inst *session.Instance, liveClaudeID string) (string, error) {
+func getSessionContentWithLive(inst *session.Instance, liveClaudeID string, peers []*session.Instance) (string, error) {
 	if session.IsClaudeCompatible(inst.Tool) && liveClaudeID != "" && liveClaudeID != inst.ClaudeSessionID {
 		inst.ClaudeSessionID = liveClaudeID
 		// #1815: read from this session's OWN pane env — weak vouch.
@@ -2033,7 +2050,7 @@ func getSessionContentWithLive(inst *session.Instance, liveClaudeID string) (str
 
 	// Use best-effort: richer recovery than GetLastResponse if the refreshed
 	// ID still doesn't resolve to a readable JSONL.
-	if resp, err := inst.GetLastResponseBestEffort(); err == nil && resp != nil && resp.Content != "" {
+	if resp, err := inst.GetLastResponseBestEffort(peers...); err == nil && resp != nil && resp.Content != "" {
 		return resp.Content, nil
 	}
 

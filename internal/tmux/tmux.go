@@ -592,6 +592,9 @@ type Session struct {
 	captureSkipUntil time.Time
 	captureSf        singleflight.Group // Deduplicates concurrent CapturePane subprocess calls
 
+	// invalidateCache sets it on every send and fresh capture: a cached window_activity listing can predate a write.
+	statusCaptureDue atomic.Bool
+
 	// Content tracking for HasUpdated (separate from StateTracker)
 	lastHash    string
 	lastContent string
@@ -808,6 +811,7 @@ func (s *Session) invalidateCache() {
 	s.cacheTime = time.Time{}
 	s.cachePrimedUntil = time.Time{}
 	s.captureSkipUntil = time.Time{}
+	s.statusCaptureDue.Store(true)
 }
 
 // SetCustomPatterns sets custom patterns for generic tool support
@@ -1087,33 +1091,10 @@ func (s *Session) Start(command string) error {
 	// session whose project directory (or worktree) was deleted starts "fine"
 	// and runs the agent against the user's home directory instead. Failing here
 	// keeps the session untouched and surfaces the real reason at the CLI.
-	workDir := s.WorkDir
-	if workDir == "" {
-		workDir = os.Getenv("HOME")
-	}
-	resolvedWorkDir, workDirErr := resolveStartWorkDir(workDir)
+	workDir, workDirErr := s.resolveSpawnWorkDir()
 	if workDirErr != nil {
-		if !s.WorkDirIsPlaceholder {
-			statusLog.Warn("tmux_start_refused_bad_workdir",
-				slog.String("session", logging.SanitizeValue(s.Name)),
-				slog.String("requested_workdir", logValue(s.diagnostic(s.WorkDir))),
-				slog.String("error", logValue(s.diagnostic(workDirErr.Error()))))
-			return workDirErr
-		}
-		// An SSH session's local path is a placeholder: the pane only runs an
-		// ssh client, so a missing local directory must not block the start.
-		// Keep tmux's historical $HOME landing, but say so instead of hiding it.
-		statusLog.Warn("tmux_start_placeholder_workdir_fallback",
-			slog.String("session", logging.SanitizeValue(s.Name)),
-			slog.String("requested_workdir", logValue(s.diagnostic(workDir))),
-			slog.String("error", logValue(s.diagnostic(workDirErr.Error()))))
-		home, homeErr := resolveStartWorkDir(os.Getenv("HOME"))
-		if homeErr != nil {
-			return workDirErr
-		}
-		resolvedWorkDir = home
+		return workDirErr
 	}
-	workDir = resolvedWorkDir
 
 	s.nameMu.Lock()
 	s.Command = command
@@ -1640,7 +1621,8 @@ func (s *Session) AbsentFromCache() bool {
 // positive hit in the default-socket cache (#755 guard) or a live PipeManager
 // control connection.
 func (s *Session) existsInProcess() bool {
-	if strings.TrimSpace(s.SocketName) == DefaultSocketName() {
+	onDefaultSocket := strings.TrimSpace(s.SocketName) == DefaultSocketName()
+	if onDefaultSocket {
 		if exists, cacheValid := sessionExistsFromCache(s.TmuxName()); cacheValid && exists {
 			return true
 		}
@@ -1648,6 +1630,12 @@ func (s *Session) existsInProcess() bool {
 	// If PipeManager has a live control connection, the session definitely exists.
 	if pm := GetPipeManager(); pm != nil {
 		if pm.IsConnected(s.TmuxName()) {
+			return true
+		}
+	}
+	if onDefaultSocket {
+		sessionCacheGate.refreshIfStale(RefreshSessionCache)
+		if exists, cacheValid := sessionExistsFromCache(s.TmuxName()); cacheValid && exists {
 			return true
 		}
 	}
@@ -1755,11 +1743,19 @@ func (s *Session) MissingCached() bool {
 	return true
 }
 
+// refreshStaleCache skips sessions on other sockets: the shared caches describe the default server only.
+func (s *Session) refreshStaleCache(gate *cacheRefreshGate, refresh func()) {
+	if strings.TrimSpace(s.SocketName) == DefaultSocketName() {
+		gate.refreshIfStale(refresh)
+	}
+}
+
 // IsPaneDead returns true if the session's pane process has exited.
 // Uses the cached pane info (refreshed once per tick) for zero-cost lookups.
 // Falls back to a direct tmux query of the primary pane to avoid false
 // positives in multi-pane layouts.
 func (s *Session) IsPaneDead() bool {
+	s.refreshStaleCache(&paneCacheGate, RefreshPaneInfoCache)
 	if info, ok := GetCachedPaneInfo(s.TmuxName()); ok {
 		return info.Dead
 	}
@@ -1983,8 +1979,11 @@ func (s *Session) Kill() error {
 		// A positive activity cache can still describe the session just killed.
 		// Only a completed probe of this exact name proves teardown succeeded.
 		if exists, probeErr := s.ProbeExists(); probeErr == nil && !exists {
-			return nil
+			err = nil
 		}
+	}
+	if err == nil && strings.TrimSpace(s.SocketName) == DefaultSocketName() {
+		forgetSessionInCache(s.TmuxName())
 	}
 
 	return err
@@ -2318,6 +2317,37 @@ func (s *Session) escalateAfterRespawn(oldPIDs []int, newPIDs []int, probeErr er
 	s.ensureProcessesDead(oldPIDs, newPIDs)
 }
 
+// resolveSpawnWorkDir validates s.WorkDir for a new pane process (#1713).
+func (s *Session) resolveSpawnWorkDir() (string, error) {
+	workDir := s.WorkDir
+	if workDir == "" {
+		workDir = os.Getenv("HOME")
+	}
+	resolvedWorkDir, workDirErr := resolveStartWorkDir(workDir)
+	if workDirErr != nil {
+		if !s.WorkDirIsPlaceholder {
+			statusLog.Warn("tmux_start_refused_bad_workdir",
+				slog.String("session", logging.SanitizeValue(s.Name)),
+				slog.String("requested_workdir", logValue(s.diagnostic(s.WorkDir))),
+				slog.String("error", logValue(s.diagnostic(workDirErr.Error()))))
+			return "", workDirErr
+		}
+		// An SSH session's local path is a placeholder: the pane only runs an
+		// ssh client, so a missing local directory must not block the start.
+		// Keep tmux's historical $HOME landing, but say so instead of hiding it.
+		statusLog.Warn("tmux_start_placeholder_workdir_fallback",
+			slog.String("session", logging.SanitizeValue(s.Name)),
+			slog.String("requested_workdir", logValue(s.diagnostic(workDir))),
+			slog.String("error", logValue(s.diagnostic(workDirErr.Error()))))
+		home, homeErr := resolveStartWorkDir(os.Getenv("HOME"))
+		if homeErr != nil {
+			return "", workDirErr
+		}
+		return home, nil
+	}
+	return resolvedWorkDir, nil
+}
+
 // RespawnPane kills the current process in the pane and starts a new command.
 // This is more reliable than sending Ctrl+C and waiting for shell prompt.
 // The -k flag kills the current process before respawning.
@@ -2329,6 +2359,11 @@ func (s *Session) escalateAfterRespawn(oldPIDs []int, newPIDs []int, probeErr er
 func (s *Session) RespawnPane(command string) error {
 	if !s.Exists() {
 		return fmt.Errorf("session does not exist: %s", s.Name)
+	}
+	// Without -c, tmux reuses the pane's original start dir and ignores a changed path.
+	workDir, workDirErr := s.resolveSpawnWorkDir()
+	if workDirErr != nil {
+		return workDirErr
 	}
 	s.invalidateCache()
 
@@ -2360,10 +2395,10 @@ func (s *Session) RespawnPane(command string) error {
 	// -t: Target pane (session:window.pane format, use session: for active pane)
 	// command: New command to run
 	target := s.Name + ":" // Append colon to target the active pane
-	args := []string{"respawn-pane", "-k", "-t", target}
+	args := []string{"respawn-pane", "-k", "-t", target, "-c", workDir}
 	fixedArgs := len(args)
 	if command != "" {
-		wrapped, wrapErr := wrapRespawnCommand(command)
+		wrapped, wrapErr := wrapRespawnCommand(cwdAssertCommand(workDir, command))
 		if wrapErr != nil {
 			return wrapErr
 		}
@@ -2499,6 +2534,7 @@ func (s *Session) DetectTool() string {
 
 	// A session created as "shell" can later launch a supported tool. Only
 	// promote it when the pane's current command identifies that tool.
+	s.refreshStaleCache(&paneCacheGate, RefreshPaneInfoCache)
 	if paneInfo, ok := GetCachedPaneInfo(s.TmuxName()); ok {
 		if tool := detectToolFromCommand(paneInfo.CurrentCommand); tool != "" {
 			s.rememberTool(tool)

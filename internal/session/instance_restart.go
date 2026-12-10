@@ -692,6 +692,8 @@ func (i *Instance) restart(env map[string]string) (err error) {
 		i.ensureClaudeSessionIDFromDiskForRestart()
 	}
 
+	i.syncTmuxWorkDir()
+
 	// If Claude session with known ID AND tmux session exists, use respawn-pane.
 	if IsClaudeCompatible(i.Tool) && i.ClaudeSessionID != "" && i.tmuxSession != nil && i.tmuxSession.Exists() {
 		// A known-ID restart resumes straight to `claude --resume <uuid>`
@@ -855,7 +857,7 @@ func (i *Instance) restart(env map[string]string) (err error) {
 
 		// If no session ID, start async detection
 		if i.OpenCodeSessionID == "" {
-			go i.detectOpenCodeSessionAsync()
+			startOpenCodeDetectionAfterRestart(i)
 		}
 
 		sessionLog.Info("restart_opencode_respawn_succeeded")

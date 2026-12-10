@@ -499,10 +499,12 @@ func (s *Storage) saveWithGroups(instances []*Instance, groupTree *GroupTree) ([
 		return nil, fmt.Errorf("storage database not initialized")
 	}
 	UpdateClaudeSessionsWithDedup(instances)
+	UpdateOpenCodeSessionsWithDedup(instances)
 	updates := make([]statedb.InstanceSnapshot, len(instances))
 	clearIntents := make([]bool, len(instances))
 	antigravityClearIntents := make([]bool, len(instances))
 	launchesWritten := make([]bool, len(instances))
+	openCodeClears := make([]bool, len(instances))
 	for i, inst := range instances {
 		if inst == nil {
 			return nil, fmt.Errorf("nil instance")
@@ -514,6 +516,7 @@ func (s *Storage) saveWithGroups(instances []*Instance, groupTree *GroupTree) ([
 		}
 		updates[i].Desired = row
 		clearIntents[i] = inst.genericSessionIDCleared
+		openCodeClears[i] = inst.openCodeSessionIDCleared
 		inst.mu.RLock()
 		antigravityClearIntents[i] = inst.antigravitySessionCleared
 		inst.mu.RUnlock()
@@ -541,6 +544,10 @@ func (s *Storage) saveWithGroups(instances []*Instance, groupTree *GroupTree) ([
 			inst.genericSessionIDCleared = false
 			original.ToolData = WriteGenericSessionIDToToolData(original.ToolData, "", time.Time{}, false)
 			original.ToolData = WriteGenericSessionScopeToToolData(original.ToolData, "", "", "", false)
+		}
+		if openCodeClears[i] {
+			inst.openCodeSessionIDCleared = false
+			original.ToolData = writeOpenCodeSessionClearToToolData(original.ToolData, false)
 		}
 		if antigravityClearIntents[i] {
 			inst.mu.Lock()
@@ -1267,6 +1274,9 @@ func instanceToRow(inst *Instance) (*statedb.InstanceRow, error) {
 		// value from a fresh CLI process instead of always-zero.
 		applyLastStartedAt(m, inst.LastStartedAt)
 		applyOpenCodeSessionDir(m, openCodeSessionID, openCodeSessionDir)
+		if openCodeSessionID == "" && inst.openCodeSessionIDCleared {
+			applyOpenCodeSessionClear(m)
+		}
 		// Custom [tools.*] conversation id — reboot-safe resume when resume_flag set.
 		// intentionalClear makes sticky MergeToolDataExtras honor operator clears
 		// without breaking stale-empty full-table saves (see generic_session_persist.go).
@@ -1705,6 +1715,8 @@ func (s *Storage) LoadWithGroupsSnapshot() ([]*Instance, []*GroupData, *statedb.
 			}
 			s.rememberInstanceSnapshot(inst, original, stored)
 		}
+		// After the snapshot, so a save writes the clear instead of merging it away.
+		UpdateOpenCodeSessionsWithDedup(instances)
 		groupsByPath := make(map[string]*statedb.GroupRow, len(dbGroups))
 		for _, row := range dbGroups {
 			groupsByPath[row.Path] = row
