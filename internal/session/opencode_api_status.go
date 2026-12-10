@@ -108,7 +108,7 @@ func (i *Instance) refreshOpenCodeBindingLocked(syncMetadata bool) {
 }
 
 func openCodeAPIQuery(binary string) openCodeAPISnapshot {
-	svc, err := resolveOpenCodeServiceForBinary(binary)
+	svc, err := openCodeServiceStatus(binary)
 	if err != nil {
 		sessionLog.Debug("opencode_api_status_unavailable", slog.String("error", err.Error()))
 		return openCodeAPISnapshot{at: time.Now()}

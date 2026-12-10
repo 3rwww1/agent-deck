@@ -368,7 +368,7 @@ func (i *Instance) CodexTurnTookInputSinceWithBudget(generation string, since ti
 // `session output --stream` (GetJSONLPathChecked: live peers sharing both the
 // session id and the transcript dir), instead of silently returning another
 // session's output. Non-Claude tools and the no-collision case delegate to
-// GetLastResponseBestEffort unchanged.
+// GetLastResponseBestEffort with the same peers.
 func (i *Instance) GetLastResponseBestEffortChecked(peers []*Instance) (*ResponseOutput, error) {
 	if IsClaudeCompatible(i.Tool) {
 		if _, err := i.GetJSONLPathChecked(peers); err != nil {
@@ -409,13 +409,13 @@ func peerClaudeSessionIDs(self *Instance, peers []*Instance) map[string]struct{}
 		p.mu.RLock()
 		id := p.ClaudeSessionID
 		p.mu.RUnlock()
-		if id == "" || id == selfID {
+		if id == "" || strings.EqualFold(id, selfID) {
 			continue
 		}
 		if ids == nil {
 			ids = make(map[string]struct{})
 		}
-		ids[id] = struct{}{}
+		ids[strings.ToLower(id)] = struct{}{}
 	}
 	return ids
 }
@@ -1344,7 +1344,7 @@ func (i *Instance) findLatestClaudeTranscriptInDir(configDir string, foreignIDs 
 		}
 		// Issue #3520: a transcript bound to another known session is that
 		// session's conversation, never this one's rollover.
-		if _, foreign := foreignIDs[c.id]; foreign {
+		if _, foreign := foreignIDs[strings.ToLower(c.id)]; foreign {
 			continue
 		}
 		data, err := os.ReadFile(filepath.Join(projectDir, c.id+".jsonl"))

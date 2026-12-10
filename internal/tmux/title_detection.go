@@ -41,9 +41,11 @@ type WindowInfo struct {
 // Pane info cache - one list-panes call per tick instead of per-session queries.
 // Mirrors the sessionCacheData pattern (tmux.go:38-42).
 var (
-	paneCacheMu   sync.RWMutex
-	paneCacheData map[string]PaneInfo
-	paneCacheTime time.Time
+	paneCacheMu       sync.RWMutex
+	paneCacheData     map[string]PaneInfo
+	paneCacheTime     time.Time
+	paneCacheStarted  time.Time
+	paneCacheStoredAt time.Time
 )
 
 // Window cache - populated alongside session cache from the same list-windows call.
@@ -177,54 +179,62 @@ func updateWindowToolCache(windowTools map[string]map[int]string) {
 // Call this ONCE per tick (from backgroundStatusUpdate), then use GetCachedPaneInfo()
 // to read cached values. Tries PipeManager first, falls back to subprocess.
 func RefreshPaneInfoCache() {
+	paneCacheGate.markWarm()
+	started := time.Now()
 	if pm := GetPipeManager(); pm != nil {
 		if info, windowTools, err := pm.RefreshAllPaneInfo(); err == nil && len(info) > 0 {
-			paneCacheMu.Lock()
-			paneCacheData = info
-			paneCacheTime = time.Now()
-			paneCacheMu.Unlock()
-			updateWindowToolCache(windowTools)
+			storePaneCache(started, time.Now(), info, windowTools)
 			return
 		}
 		statusLog.Debug("pane_cache_subprocess_fallback")
 	}
 
-	// Subprocess fallback: list-panes -a (3s timeout to prevent freeze when server is dead).
+	// Subprocess fallback: list-panes -a, bounded to prevent a freeze when the server is dead.
 	// Package-level probe: routes through tmuxExecContext + DefaultSocketName()
 	// so installations with [tmux].socket_name set see their isolated server
 	// (#687 follow-up, v1.7.55).
 	// PrefetchInventory may already have listed it.
 	listing, prefetched := takeInventory(DefaultSocketName(), inventoryPanes)
 	if !prefetched {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), tmuxPollTimeout)
 		defer cancel()
 		cmd := tmuxExecContext(ctx, DefaultSocketName(), "list-panes", "-a", "-F", listPanesFormat)
-		listing.out, listing.err = commandOutput(cmd)
+		listing.out, listing.err = commandOutputUnpiped(cmd)
 		listing.at = time.Now()
 	} else {
-		// A cache already published from a newer listing keeps its answer,
-		// as in RefreshSessionCache.
-		paneCacheMu.RLock()
-		newer := paneCacheTime.After(listing.at)
-		paneCacheMu.RUnlock()
-		if newer {
-			return
+		started = listing.started
+		if started.IsZero() {
+			started = listing.at
 		}
 	}
 	if err := listing.err; err != nil {
+		paneCacheMu.Lock()
+		if paneCacheStoredAt.Before(started) && !paneCacheTime.After(listing.at) {
+			paneCacheGate.markFailed()
+		}
+		paneCacheMu.Unlock()
 		statusLog.Debug("pane_cache_refresh_failed", "error", err)
 		return
 	}
 
 	newCache, windowTools := parseListPanesOutput(string(listing.out))
+	storePaneCache(started, listing.at, newCache, windowTools)
+}
 
-	// Stamped with the time tmux answered, as RefreshSessionCache does.
+// storePaneCache drops a listing that began before the stored one, so a slower, older refresh never wins.
+func storePaneCache(started, observed time.Time, info map[string]PaneInfo, windowTools map[string]map[int]string) {
 	paneCacheMu.Lock()
-	paneCacheData = newCache
-	paneCacheTime = listing.at
-	paneCacheMu.Unlock()
-
+	if started.Before(paneCacheStarted) || observed.Before(paneCacheTime) {
+		paneCacheMu.Unlock()
+		return
+	}
+	now := time.Now()
+	paneCacheData = info
+	paneCacheTime = observed
+	paneCacheStarted = started
+	paneCacheStoredAt = now
 	updateWindowToolCache(windowTools)
+	paneCacheMu.Unlock()
 }
 
 // listPanesFormat is the `list-panes -a` format parseListPanesOutput reads.
@@ -331,15 +341,18 @@ func publishSessionAndPaneCaches(sessions map[string]int64, panes map[string]Pan
 	sessionCacheMu.Lock()
 	sessionCacheData = sessions
 	sessionCacheTime = now
+	sessionCacheStarted = now
+	sessionCacheStoredAt = now
 	sessionCacheListsDefault = listsDefault
 	sessionCacheMu.Unlock()
 
 	paneCacheMu.Lock()
 	paneCacheData = panes
 	paneCacheTime = now
-	paneCacheMu.Unlock()
-
+	paneCacheStarted = now
+	paneCacheStoredAt = now
 	updateWindowToolCache(windowTools)
+	paneCacheMu.Unlock()
 }
 
 // RefreshSessionAndPaneCaches updates session existence/activity, pane
@@ -556,7 +569,7 @@ func GetCachedPaneInfoSnapshot(sessionName string) (PaneInfo, time.Time, bool) {
 	paneCacheMu.RLock()
 	defer paneCacheMu.RUnlock()
 
-	if paneCacheData == nil || time.Since(paneCacheTime) > 4*time.Second {
+	if paneCacheStale() {
 		return PaneInfo{}, time.Time{}, false
 	}
 
@@ -614,3 +627,16 @@ func containsDoneMarker(s string) bool {
 	}
 	return false
 }
+
+const paneCacheTTL = 4 * time.Second
+
+// Caller must hold paneCacheMu.
+func paneCacheStale() bool {
+	return paneCacheData == nil || time.Since(paneCacheTime) > paneCacheTTL
+}
+
+var paneCacheGate = cacheRefreshGate{ttl: paneCacheTTL, stale: func() bool {
+	paneCacheMu.RLock()
+	defer paneCacheMu.RUnlock()
+	return paneCacheStale()
+}}

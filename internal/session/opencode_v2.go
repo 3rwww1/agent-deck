@@ -115,14 +115,10 @@ func (i *Instance) buildOpenCodeV2Command(command string) string {
 	if sessionID != "" {
 		quotedID := shellescape.Quote(sessionID)
 		steps := openCodeV2OptionCommands(bin, quotedID, opts)
-		steps = append(steps, fmt.Sprintf("%s -s %s%s", bin, quotedID, i.openCodeResumeDirArg(sessionDir)))
+		steps = append(steps, fmt.Sprintf("%s -s %s%s", i.attachOpenCodeSessionToSharedService(bin, quotedID, false), quotedID, i.openCodeResumeDirArg(sessionDir)))
 		return strings.Join(steps, " && ")
 	}
-	if opts.SessionMode == "continue" && opts.Model == "" && opts.Agent == "" {
-		// The TUI selects the last session; do not create a replacement for it.
-		return bin + " -c"
-	}
-	if opts.Model == "" && opts.Agent == "" && (i.IsSSH() || i.IsSandboxed()) {
+	if opts.SessionMode != "continue" && opts.Model == "" && opts.Agent == "" && (i.IsSSH() || i.IsSandboxed()) {
 		return bin
 	}
 	body := map[string]any{"title": i.Title, "location": map[string]string{"directory": i.ProjectPath}}
@@ -154,7 +150,17 @@ func (i *Instance) buildOpenCodeV2Command(command string) string {
 	steps = append(steps,
 		`if [ -z "$new_id" ]; then echo 'OpenCode create did not return a session id' >&2; exit 1; fi`,
 		`if [ -n "$TMUX" ]; then tmux set-environment OPENCODE_SESSION_ID "$new_id" 2>/dev/null || true; fi`,
-		fmt.Sprintf(`exec %s -s "$new_id"`, bin),
+		fmt.Sprintf(`%s -s "$new_id"`, i.attachOpenCodeSessionToSharedService(bin, `"$new_id"`, false)),
 	)
 	return strings.Join(steps, " && ")
+}
+
+// openCodeV2HasSessionOptions reports a model or agent the launch must switch to first.
+func (i *Instance) openCodeV2HasSessionOptions() bool {
+	opts := i.GetOpenCodeOptions()
+	if opts == nil {
+		cfg, _ := LoadUserConfig()
+		opts = NewOpenCodeOptions(cfg)
+	}
+	return opts.Model != "" || opts.Agent != ""
 }

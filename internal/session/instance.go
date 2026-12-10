@@ -282,6 +282,9 @@ type Instance struct {
 	// MergeToolDataExtras does not resurrect a prior binding. Not persisted;
 	// a non-empty GenericSessionID always clears this flag.
 	genericSessionIDCleared bool
+	// openCodeSessionIDCleared is the same explicit-clear intent for
+	// OpenCodeSessionID.
+	openCodeSessionIDCleared bool
 	// genericSessionPersistErr holds why the last custom-tool conversation-id
 	// write-through failed, so a bind that never reached disk can be told from
 	// one that did. Read through GenericSessionPersistError.
@@ -1137,6 +1140,16 @@ type MultiRepoWorktree struct {
 // IsMultiRepo returns true if this session has multi-repo mode enabled.
 func (inst *Instance) IsMultiRepo() bool {
 	return inst.MultiRepoEnabled
+}
+
+// syncTmuxWorkDir points the respawn fast paths at the current path: a
+// same-process `session move` edits ProjectPath after the tmux session loaded.
+func (inst *Instance) syncTmuxWorkDir() {
+	if inst.tmuxSession == nil {
+		return
+	}
+	inst.tmuxSession.WorkDir = inst.EffectiveWorkingDir()
+	inst.tmuxSession.WorkDirIsPlaceholder = inst.IsSSH()
 }
 
 // AllProjectPaths returns all project paths: [ProjectPath] + AdditionalPaths.

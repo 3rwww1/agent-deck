@@ -16,13 +16,15 @@ import (
 // When the server is dead, all subprocess calls take ~3s to fail.
 // This flag short-circuits expensive status loops to prevent UI freezes.
 var (
-	serverAliveMu   sync.RWMutex
-	serverAliveVal  = true
-	serverAliveTime time.Time
+	serverAliveMu       sync.RWMutex
+	serverAliveVal      = true
+	serverAliveTime     time.Time
+	serverAliveTimeouts int
+	serverAliveVerdicts int // verdicts written, so a timeout that overlapped one is not counted
 )
 
 // IsServerAlive returns whether the tmux server was recently reachable.
-// Result is cached for 5 seconds to avoid redundant checks.
+// A verdict is cached for 5 seconds, except that a first timeout on an alive server is re-probed at once.
 func IsServerAlive() bool {
 	serverAliveMu.RLock()
 	if !serverAliveTime.IsZero() && time.Since(serverAliveTime) < 5*time.Second {
@@ -30,23 +32,40 @@ func IsServerAlive() bool {
 		serverAliveMu.RUnlock()
 		return alive
 	}
+	verdictsBefore := serverAliveVerdicts
 	serverAliveMu.RUnlock()
 
 	ctx, cancel := context.WithTimeout(context.Background(), tmuxPollTimeout)
 	defer cancel()
 	out, err := commandCombinedOutput(tmuxExecContext(ctx, DefaultSocketName(), "list-sessions", "-F", "#{session_name}"))
-	alive := err == nil || (!strings.Contains(string(out), "server exited") &&
-		!strings.Contains(string(out), "lost server") &&
-		ctx.Err() != context.DeadlineExceeded)
-
-	// "no server running" with quick response is fine - server just has no sessions
-	if err != nil && strings.Contains(string(out), "no server running") {
-		alive = true
-	}
 
 	serverAliveMu.Lock()
-	serverAliveVal = alive
-	serverAliveTime = time.Now()
+	var alive bool
+	msg := string(out)
+	lost := strings.Contains(msg, "server exited") || strings.Contains(msg, "lost server")
+	switch {
+	case err != nil && !lost && ctx.Err() == context.DeadlineExceeded:
+		// Only a hung or loaded server times out, so death needs two timeouts in a row.
+		if serverAliveVerdicts == verdictsBefore {
+			serverAliveVerdicts++
+			serverAliveTimeouts++
+			if serverAliveTimeouts >= 2 {
+				serverAliveVal = false
+			}
+			if serverAliveVal {
+				serverAliveTime = time.Time{}
+			} else {
+				serverAliveTime = time.Now()
+			}
+		}
+		alive = serverAliveVal
+	default:
+		alive = err == nil || !lost
+		serverAliveTimeouts = 0
+		serverAliveVal = alive
+		serverAliveTime = time.Now()
+		serverAliveVerdicts++
+	}
 	serverAliveMu.Unlock()
 
 	if !alive {
@@ -64,6 +83,10 @@ var (
 	sessionCacheTime time.Time
 	// True only when the latest publish listed the default socket itself: retained or other-socket entries prove no absence.
 	sessionCacheListsDefault bool
+	// sessionCacheStarted is when the stored listing began, so a slower, older refresh never overwrites it.
+	sessionCacheStarted time.Time
+	// sessionCacheStoredAt lets a failed refresh keep a listing stored while it ran.
+	sessionCacheStoredAt time.Time
 )
 
 // sessionCacheTTL is the single TTL governing both sessionExistsFromCache
@@ -81,6 +104,12 @@ func sessionCacheStale() bool {
 	return sessionCacheData == nil || time.Since(sessionCacheTime) > sessionCacheTTL
 }
 
+var sessionCacheGate = cacheRefreshGate{ttl: sessionCacheTTL, stale: func() bool {
+	sessionCacheMu.RLock()
+	defer sessionCacheMu.RUnlock()
+	return sessionCacheStale()
+}}
+
 // RefreshSessionCache updates the cache of existing tmux sessions and their activity
 // Call this ONCE per tick, then use Session.Exists() and Session.GetWindowActivity()
 // which read from cache. This reduces 30+ subprocess spawns to just 1 per tick cycle.
@@ -93,20 +122,13 @@ func sessionCacheStale() bool {
 func RefreshSessionCache() {
 	finish := logging.TraceOp(perfLog, "refresh_session_cache", 100*time.Millisecond)
 	defer finish()
+	sessionCacheGate.markWarm()
+	started := time.Now()
 
 	// Try control mode pipe first (zero subprocess)
 	if pm := GetPipeManager(); pm != nil {
 		if activities, windows, listed, err := pm.refreshAllActivitiesBySocket(); err == nil && len(activities) > 0 {
-			sessionCacheMu.Lock()
-			sessionCacheData = activities
-			sessionCacheTime = time.Now()
-			sessionCacheListsDefault = listed[DefaultSocketName()]
-			sessionCacheMu.Unlock()
-
-			windowCacheMu.Lock()
-			windowCacheData = windows
-			windowCacheTime = time.Now()
-			windowCacheMu.Unlock()
+			storeSessionCache(started, time.Now(), activities, windows, listed[DefaultSocketName()])
 			return
 		}
 		// Pipe failed: log it so we can verify zero subprocess usage
@@ -117,22 +139,16 @@ func RefreshSessionCache() {
 	// server is dead), unless PrefetchInventory already listed it.
 	listing, prefetched := takeInventory(DefaultSocketName(), inventoryWindows)
 	if !prefetched {
-		ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+		ctx, cancel := context.WithTimeout(context.Background(), tmuxPollTimeout)
 		defer cancel()
 		cmd := tmuxExecContext(ctx, DefaultSocketName(), "list-windows", "-a", "-F", listWindowsFormat)
-		listing.out, listing.err = commandOutput(cmd)
+		listing.out, listing.err = commandOutputUnpiped(cmd)
 		listing.expired = ctx.Err() != nil
 		listing.at = time.Now()
 	} else {
-		// A prefetched listing is older than the moment it is read. A cache
-		// already published from a newer listing (another refresh ran in
-		// between) keeps its answer: the older one would bring back a
-		// session killed, or drop one created, since.
-		sessionCacheMu.RLock()
-		newer := sessionCacheTime.After(listing.at)
-		sessionCacheMu.RUnlock()
-		if newer {
-			return
+		started = listing.started
+		if started.IsZero() {
+			started = listing.at
 		}
 	}
 	output, err := listing.out, listing.err
@@ -147,29 +163,44 @@ func RefreshSessionCache() {
 	}
 	if err != nil {
 		sessionCacheMu.Lock()
-		sessionCacheData = nil
-		sessionCacheTime = time.Time{}
-		sessionCacheListsDefault = false
+		invalidate := sessionCacheStoredAt.Before(started) && !sessionCacheStarted.After(started) && !sessionCacheTime.After(listing.at)
+		if invalidate {
+			sessionCacheData = nil
+			sessionCacheTime = time.Time{}
+			sessionCacheListsDefault = false
+			sessionCacheStarted = started
+			sessionCacheGate.markFailed()
+		}
 		sessionCacheMu.Unlock()
 		// A poller must not reuse a snapshot whose session cache is gone.
-		forgetPollSnapshot()
+		if invalidate {
+			forgetPollSnapshot()
+		}
 		return
 	}
 
 	newSessionCache, newWindowCache := parseListWindowsOutput(string(output))
+	storeSessionCache(started, listing.at, newSessionCache, newWindowCache, true)
+}
 
-	// Stamped with the time tmux answered, so a prefetched listing expires
-	// when its own command's would have.
+func storeSessionCache(started, observed time.Time, sessions map[string]int64, windows map[string][]WindowInfo, listsDefault bool) {
 	sessionCacheMu.Lock()
-	sessionCacheData = newSessionCache
-	sessionCacheTime = listing.at
-	sessionCacheListsDefault = true
-	sessionCacheMu.Unlock()
+	if started.Before(sessionCacheStarted) || observed.Before(sessionCacheTime) {
+		sessionCacheMu.Unlock()
+		return
+	}
+	now := time.Now()
+	sessionCacheData = sessions
+	sessionCacheTime = observed
+	sessionCacheStarted = started
+	sessionCacheStoredAt = now
+	sessionCacheListsDefault = listsDefault
 
 	windowCacheMu.Lock()
-	windowCacheData = newWindowCache
-	windowCacheTime = listing.at
+	windowCacheData = windows
+	windowCacheTime = observed
 	windowCacheMu.Unlock()
+	sessionCacheMu.Unlock()
 }
 
 // listWindowsFormat is the `list-windows -a` format parseListWindowsOutput
@@ -287,7 +318,7 @@ func defaultListSessionsOnSocket(socketName string) (map[string]struct{}, error)
 	ctx, cancel := context.WithTimeout(context.Background(), hasSessionProbeTimeout)
 	defer cancel()
 
-	out, err := commandOutput(tmuxExecContext(ctx, socketName, "list-sessions", "-F", listSessionsFormat))
+	out, err := commandOutputUnpiped(tmuxExecContext(ctx, socketName, "list-sessions", "-F", listSessionsFormat))
 	return sessionNamesFromListing(socketName, tmuxListing{out: out, err: err, expired: ctx.Err() == context.DeadlineExceeded})
 }
 
@@ -446,8 +477,19 @@ func registerSessionInCache(name string) {
 		sessionCacheData = make(map[string]int64)
 	}
 
-	// Add session with current time as activity
-	sessionCacheData[name] = time.Now().Unix()
+	// Add session with current time as activity, and drop any listing taken before it existed
+	now := time.Now()
+	sessionCacheData[name] = now.Unix()
+	sessionCacheStarted = now
+	sessionCacheStoredAt = now
+}
+
+// forgetSessionInCache drops a killed session, and any listing taken before the kill.
+func forgetSessionInCache(name string) {
+	sessionCacheMu.Lock()
+	defer sessionCacheMu.Unlock()
+	delete(sessionCacheData, name)
+	sessionCacheStarted = time.Now()
 }
 
 // sessionActivityFromCache gets session activity timestamp from cache
