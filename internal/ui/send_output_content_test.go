@@ -166,3 +166,26 @@ func TestGetSessionContentWithLive_Issue3520_NeverReturnsPeerTranscript(t *testi
 		t.Fatalf("child's id was rebound to %q", child.ClaudeSessionID)
 	}
 }
+
+// A lane that has not replied yet never shows a peer's reply from its directory.
+func TestGetSessionContentWithLive_NeverReturnsPeerTranscript(t *testing.T) {
+	tempProject := t.TempDir()
+	cleanup := setupClaudeConfigWithTwoJSONLs(t, tempProject,
+		"peer-a-uuid", "PEER_A_REPLY", "peer-b-uuid", "PEER_B_REPLY")
+	defer cleanup()
+
+	lane := session.NewInstance("lane", tempProject)
+	lane.Tool, lane.ClaudeSessionID, lane.LastStartedAt = "claude", "lane-uuid", time.Now().Add(-time.Hour)
+	peers := []*session.Instance{lane}
+	for _, id := range []string{"peer-a-uuid", "peer-b-uuid"} {
+		peer := session.NewInstance(id, tempProject)
+		peer.Tool, peer.ClaudeSessionID = "claude", id
+		peers = append(peers, peer)
+	}
+	if content, _ := getSessionContentWithLive(lane, "", peers); strings.Contains(content, "PEER_") {
+		t.Fatalf("lane content is a peer's reply: %q", content)
+	}
+	if content, _ := getSessionContentWithLive(lane, "", peers[:2]); !strings.Contains(content, "PEER_B_REPLY") {
+		t.Fatalf("lane content = %q; want the transcript no peer is bound to, as the lane's rollover", content)
+	}
+}

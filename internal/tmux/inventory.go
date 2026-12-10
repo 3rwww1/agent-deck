@@ -109,6 +109,7 @@ type tmuxListing struct {
 	out     []byte
 	err     error
 	expired bool
+	started time.Time
 	at      time.Time
 }
 
@@ -190,7 +191,8 @@ func prefetchInventory(socket string, parts []inventoryPart) {
 	// time (#3089).
 	ctx, cancel := context.WithTimeout(context.Background(), tmuxPollTimeout)
 	defer cancel()
-	out, err := commandOutput(tmuxExecContext(ctx, socket, args...))
+	started := time.Now()
+	out, err := commandOutputUnpiped(tmuxExecContext(ctx, socket, args...))
 	expired := err != nil && ctx.Err() != nil
 	at := time.Now()
 
@@ -226,6 +228,7 @@ func prefetchInventory(socket string, parts []inventoryPart) {
 		inventory[socket] = map[inventoryPart]tmuxListing{}
 	}
 	for part, l := range listings {
+		l.started = started
 		inventory[socket][part] = l
 	}
 }

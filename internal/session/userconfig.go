@@ -123,6 +123,16 @@ type UserConfig struct {
 	// Default: true (nil = true); unreadable config disables automatic naming.
 	PushTitle *bool `toml:"push_title,omitempty"`
 
+	// NativeNameFromPath names the tool's own session after its place in the
+	// tree, group path + "/" + title, for Claude (--name) and OpenCode 2.x
+	// (session title). Applies at the next start/restart. Default: false.
+	NativeNameFromPath bool `toml:"native_name_from_path,omitempty"`
+
+	// UniquePaths refuses a create, rename or move that would give two
+	// sessions the same title in one group. Existing duplicates are listed by
+	// `agent-deck group duplicates`, never renamed. Default: false.
+	UniquePaths bool `toml:"unique_paths,omitempty"`
+
 	// GroupSort controls the order of sessions within a group.
 	//   "creation"   (default) — fixed creation order; honors K/J manual reorder.
 	//   "attention"            — error/waiting/idle tiers, longest-waiting first.
@@ -2587,6 +2597,18 @@ func (c *UserConfig) GetPushTitle() bool {
 		return true
 	}
 	return *c.PushTitle
+}
+
+// GetNativeNameFromPath returns whether the native session name carries the
+// group path. Defaults to false.
+func (c *UserConfig) GetNativeNameFromPath() bool {
+	return c.NativeNameFromPath
+}
+
+// GetUniquePaths returns whether a title must be unique within its group.
+// Defaults to false.
+func (c *UserConfig) GetUniquePaths() bool {
+	return c.UniquePaths
 }
 
 // GetGroupSort returns the normalized within-group sort mode. The supported
