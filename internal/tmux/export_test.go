@@ -1,9 +1,6 @@
 package tmux
 
-import (
-	"testing"
-	"time"
-)
+import "testing"
 
 // SetCachedSubstateForTest seeds the cached substate so tests can exercise
 // layers that read it without classifying a real pane. It lives in a _test.go
@@ -17,13 +14,6 @@ func (s *Session) SetCachedSubstateForTest(sub Substate, detail string) {
 // ResetServerAliveCacheForTest forces the next IsServerAlive call to probe, now and after the test.
 func ResetServerAliveCacheForTest(t testing.TB) {
 	t.Helper()
-	reset := func() {
-		serverAliveMu.Lock()
-		serverAliveVal = true
-		serverAliveTime = time.Time{}
-		serverAliveTimeouts = 0
-		serverAliveMu.Unlock()
-	}
-	reset()
-	t.Cleanup(reset)
+	resetServerAliveCache()
+	t.Cleanup(resetServerAliveCache)
 }

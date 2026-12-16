@@ -108,7 +108,7 @@ P1 enabled two producers; the pi producer followed (#2482 Pi row). Each is pinne
 |---|---|---|---|---|
 | Claude Code | `hook-handler` | `UserPromptSubmit.prompt` | `Stop.last_assistant_message` + `transcript_path` | `claude_*_v1.json` |
 | Codex CLI | `codex-notify` (the existing `notify` line) | `input-messages` (last) on the same payload | `agent-turn-complete.last-assistant-message`, keyed by `turn-id` | `codex_notify_v1.json` |
-| pi | the pi extension (v6) through `hook-handler` | last `input` text, carried as `prompt` on the settle payload | last `turn_end` text of the run, sent on `agent_settled` when the run completed; keyed by the run (`run_id`), the key its inbox record carries, so a ledger parent is shown the run once when the ledger reaches it first, and twice with its text kept when the inbox does; without a `run_id` (an entry spooled before the upgrade, or a v3 extension) by session id and `messageEntryId`; tail-capped at 16 KiB | `pi_agentsettled_v4.json`, `pi_agentsettled_v3.json` |
+| pi | the pi extension (v7) through `hook-handler` | last `input` text, carried as `prompt` on the settle payload | last `turn_end` text of the run, sent on `agent_settled` when the run completed; keyed by the run (`run_id`), the key its inbox record carries, so a ledger parent is shown the run once when the ledger reaches it first, and twice with its text kept when the inbox does; without a `run_id` (an entry spooled before the upgrade, or a v3 extension) by session id and `messageEntryId`; tail-capped at 16 KiB | `pi_agentsettled_v4.json`, `pi_agentsettled_v3.json` |
 
 A Codex `Stop` hook pointed at `hook-handler` is recognised by its
 `turn_id` and never spooled, so notify and Stop cannot produce one turn
@@ -149,8 +149,8 @@ Not in P1 (notes):
   hooks already installed; `notify` carries the text).
 - Gemini, Cursor, Hermes and OpenCode producers: specified (matrix
   rows), not enabled. No installed file of theirs changes in this PR.
-- Dropped from the research row, for later: a `tools/replay2469` run
-  against the ledger, Cursor transcript roots in `ValidateTranscriptPath`,
+- Dropped from the research row, for later: replaying the #2469 turn
+  classifier against the ledger, Cursor transcript roots in `ValidateTranscriptPath`,
   and fswatch on the spool (the daemon polls; its interval is seconds).
 - Claude classification and the inbox differ only where the inbox path
   sees something the spool does not carry: a flip into the error status and
@@ -550,7 +550,7 @@ line only, through the same `session send --no-wait` the inbox wake uses).
 
 A pi parent listed in `consumers` is enrolled like a Claude one (marker
 `tool: pi`) once its launch exported a socket path in `AGENTDECK_PI_SOCKET`
-(below: pi >= 1.2.0, `agent-deck pi-hooks install` at extension v6, a local
+(below: pi >= 1.2.0, `agent-deck pi-hooks install` at extension v7, a local
 launch); the daemon reads that from the persisted launch decision
 (`PiSocketExported`). Every pass keeps the marker's `tool` and `pi_socket` true
 to what the parent's pane runs: the tool its last launch recorded
@@ -717,7 +717,7 @@ restart) holds the path: the new socket replaces it. A parent that drains after
 a relaunch without the socket has no `pi_socket`, so during its drain only
 `pane_guest` is checked. A session launched before this version is not
 enrolled until a relaunch (no launch decision was persisted for it), and a
-launch with a v5 extension exports no socket, so an enrolled pi runs v6 unless
+launch with a v5 extension exports no socket, so an enrolled pi runs v7 unless
 its extension file changed after the launch. Not covered: a nested pi whose environment
 lost `AGENTDECK_PI_HOST_PID` but kept `AGENTDECK_PI_SOCKET` takes the socket
 over and is the host from then on; a nested pi or Claude can still run
@@ -775,6 +775,18 @@ environment) is recorded as from `cli`, never attributed to that session.
 Restart the notify daemon after upgrading: an older daemon does not set the
 machine-send flag, so its wake lines keep counting as `cli` sends until it
 restarts.
+A wake that `session send --require-input-prompt` refuses before any key
+reached the pane (an open menu or dialog, no input prompt, a draft in the
+input box, another sender holding the target) exits with exit status 3; the
+long-running notify daemon retries only that status. Any other failure, and
+every failure of a send without `AGENTDECK_SEND_MACHINE=1`, exits 1.
+The conductor heartbeat (script and bridge) and the standing-order timer run
+their guarded send with `AGENTDECK_SEND_UNATTENDED=1`: under
+`send_transport = "auto"` such a send takes Claude's messaging socket when
+one resolves, and the `--require-input-prompt` guard covers only a typed
+fallback, as for a wake. It is still recorded as a send. A timer of your own
+that runs `session send --require-input-prompt` can set the same variable to
+keep the socket; without it a guarded send always takes tmux.
 A queued send's sender is persisted in the queue record
 (`sender`, shared with the send journal and failure notification) and read
 when its final state is published, never taken from the worker's environment; the delivery's

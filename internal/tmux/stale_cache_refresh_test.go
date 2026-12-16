@@ -53,6 +53,7 @@ func resetStaleCachesForTest(t *testing.T) {
 	reset := func() {
 		sessionCacheMu.Lock()
 		sessionCacheData, sessionCacheTime, sessionCacheStarted, sessionCacheStoredAt = nil, time.Time{}, time.Time{}, time.Time{}
+		sessionCacheListsDefault = false
 		sessionCacheMu.Unlock()
 		paneCacheMu.Lock()
 		paneCacheData, paneCacheTime, paneCacheStarted, paneCacheStoredAt = nil, time.Time{}, time.Time{}, time.Time{}
@@ -241,10 +242,10 @@ func TestStaleCacheRefresh_IsolatedSocketSkipsSharedRefresh(t *testing.T) {
 func TestStaleCacheRefresh_OlderListingNeverOverwritesNewer(t *testing.T) {
 	resetStaleCachesForTest(t)
 	older, newer := time.Now(), time.Now().Add(time.Millisecond)
-	storeSessionCache(newer, map[string]int64{"fresh": 1}, nil)
-	storeSessionCache(older, map[string]int64{"killed": 1}, nil)
-	storePaneCache(newer, map[string]PaneInfo{"fresh": {}}, nil)
-	storePaneCache(older, map[string]PaneInfo{"killed": {}}, nil)
+	storeSessionCache(newer, time.Now(), map[string]int64{"fresh": 1}, nil, true)
+	storeSessionCache(older, time.Now(), map[string]int64{"killed": 1}, nil, true)
+	storePaneCache(newer, time.Now(), map[string]PaneInfo{"fresh": {}}, nil)
+	storePaneCache(older, time.Now(), map[string]PaneInfo{"killed": {}}, nil)
 	if exists, valid := sessionExistsFromCache("killed"); !valid || exists {
 		t.Fatalf("older session listing won: exists=%v valid=%v", exists, valid)
 	}
@@ -277,7 +278,7 @@ func TestStaleCacheRefresh_RegisteredSessionSurvivesOlderListing(t *testing.T) {
 	resetStaleCachesForTest(t)
 	began := time.Now()
 	registerSessionInCache("new-one")
-	storeSessionCache(began, map[string]int64{"other": 1}, nil)
+	storeSessionCache(began, time.Now(), map[string]int64{"other": 1}, nil, true)
 	sessionCacheMu.RLock()
 	_, kept := sessionCacheData["new-one"]
 	sessionCacheMu.RUnlock()
@@ -313,7 +314,7 @@ func TestStaleCacheRefresh_KilledSessionSurvivesOlderListing(t *testing.T) {
 	resetStaleCachesForTest(t)
 	began := time.Now()
 	forgetSessionInCache("gone")
-	storeSessionCache(began, map[string]int64{"gone": 1}, nil)
+	storeSessionCache(began, time.Now(), map[string]int64{"gone": 1}, nil, true)
 	sessionCacheMu.RLock()
 	_, back := sessionCacheData["gone"]
 	sessionCacheMu.RUnlock()

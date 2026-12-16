@@ -9,6 +9,7 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/session"
 	"github.com/asheshgoplani/agent-deck/internal/statedb"
 	"github.com/asheshgoplani/agent-deck/internal/tmux"
+	"github.com/asheshgoplani/agent-deck/internal/voicestate"
 )
 
 // SessionListIn is the input of session.list.
@@ -16,7 +17,7 @@ type SessionListIn struct {
 	Profile           string `json:"profile" doc:"Profile to list; ignored with all_profiles"`
 	AllProfiles       bool   `json:"all_profiles,omitempty" doc:"List every profile"`
 	IncludeSuperseded bool   `json:"include_superseded,omitempty" doc:"Include archived source rows retained for cross-harness recovery"`
-	LiveStatus        bool   `json:"live_status,omitempty" doc:"Refresh status and fill the live fields (status, substate, viewers, model); single profile only"`
+	LiveStatus        bool   `json:"live_status,omitempty" doc:"Refresh status and fill the live fields (status, substate, viewers, model); per profile with all_profiles"`
 	ExcludeArchived   bool   `json:"exclude_archived,omitempty" doc:"Skip archived sessions before any status work or encoding"`
 }
 
@@ -43,7 +44,7 @@ type ProfileSessions struct {
 // SessionRow is one listed session. Status is the raw session status; the
 // fields marked live are only filled with live_status.
 //
-// Field order and tags mirror the sessionJSON struct of buildListJSON in
+// Field order and tags mirror the sessionJSON struct of buildListJSONRows in
 // cmd/agent-deck/main.go: `list --json` marshals these rows directly, so a
 // reorder here changes its bytes.
 type SessionRow struct {
@@ -84,6 +85,7 @@ type SessionRow struct {
 	TranscriptPath    string         `json:"transcript_path,omitempty"`
 	ResolvedCodexHome string         `json:"resolved_codex_home,omitempty"`
 	LastActivityAt    string         `json:"last_activity_at,omitempty" doc:"live"`
+	LastAccessedAt    string         `json:"last_accessed_at,omitempty" doc:"live; when the user last attached (Instance.LastAccessedAt); absent when never attached, or on a remote older than this field"`
 	WaitingSince      string         `json:"waiting_since,omitempty" doc:"live; when a waiting session's status changed to waiting (state.db status_changes); for a session waiting since before that table existed, its last activity time; absent when not waiting or unknown"`
 	Viewers           *[]tmux.Viewer `json:"viewers,omitempty" doc:"live; absent when tmux could not be asked"`
 
@@ -99,11 +101,16 @@ type SessionRow struct {
 	// a consumer finds a renamed or decorated conductor without parsing its
 	// title. Absent for any other session.
 	ConductorName string `json:"conductor_name,omitempty" doc:"stable conductor name of a conductor session (survives renames); absent for other sessions"`
+
+	// VoiceTarget is true on the single row that currently holds the owner's
+	// voice mic (from internal/voicestate, local current.json or mirror.json);
+	// absent otherwise.
+	VoiceTarget bool `json:"voice_target,omitempty" doc:"live; true on the single row that is the current voice target; absent otherwise"`
 }
 
 func sessionList(ctx context.Context, in SessionListIn) (SessionListOut, error) {
 	if in.AllProfiles {
-		return listAllProfiles(in)
+		return listAllProfiles(ctx, in)
 	}
 	storage, err := session.NewStorageWithProfile(in.Profile)
 	if err != nil {
@@ -113,10 +120,25 @@ func sessionList(ctx context.Context, in SessionListIn) (SessionListOut, error) 
 	if err != nil {
 		return SessionListOut{}, &Error{Code: CodeStorage, Message: fmt.Sprintf("failed to load sessions: %v", err), Cause: err}
 	}
+	var voiceState *voicestate.State
+	if in.LiveStatus {
+		voiceState = CurrentVoiceState()
+	}
+	rows, stats := profileSessionRows(ctx, storage, storage.Profile(), instances, in, voiceState)
+	return SessionListOut{Profile: storage.Profile(), Sessions: rows, Stats: stats}, nil
+}
+
+// profileSessionRows is the listing of one loaded profile: the visible rows
+// (minus archived ones with exclude_archived), with the live status pass when
+// in.LiveStatus is set. The single-profile and the all-profiles listings both
+// build their rows here, so a row of `list --all --json` has the same fields
+// and the same status as the row `-p <profile> list --json` prints. stats is
+// nil when no status pass ran.
+func profileSessionRows(ctx context.Context, storage *session.Storage, profile string, instances []*session.Instance, in SessionListIn, voiceState *voicestate.State) ([]SessionRow, *session.ListStats) {
 	if !in.IncludeSuperseded {
 		instances = session.VisibleInstances(instances)
 	}
-	out := SessionListOut{Profile: storage.Profile(), Sessions: []SessionRow{}}
+	rows := []SessionRow{}
 	// all keeps archived rows for parent-path recovery; only listed rows get
 	// a status pass (#3089).
 	all := instances
@@ -124,14 +146,14 @@ func sessionList(ctx context.Context, in SessionListIn) (SessionListOut, error) 
 		instances = session.FilterInstancesByArchive(instances, false)
 	}
 	if len(instances) == 0 {
-		return out, nil
+		return rows, nil
 	}
 	transcripts := session.ListedTranscriptPaths(instances)
 	if !in.LiveStatus {
 		for _, inst := range instances {
-			out.Sessions = append(out.Sessions, staticSessionRow(inst, all, out.Profile, transcripts))
+			rows = append(rows, staticSessionRow(inst, all, profile, transcripts))
 		}
-		return out, nil
+		return rows, nil
 	}
 
 	// Warm the pane-title cache and hook statuses so the listing reports the
@@ -139,19 +161,19 @@ func sessionList(ctx context.Context, in SessionListIn) (SessionListOut, error) 
 	started := time.Now()
 	tmuxBefore := tmux.SubprocessStarts()
 	skipsBefore := tmux.CaptureBatchSkips()
+	session.PrefetchListInventory(instances)
 	refresh, cached := session.CLIStatusCandidates(instances)
 	session.RefreshInstancesForCLIStatus(refresh)
-	out.Sessions = liveSessionRows(ctx, out.Profile, instances, all, cached, transcripts, ReadStatusStamps(storage))
+	rows = liveSessionRows(ctx, profile, instances, all, cached, transcripts, ReadStatusStamps(storage), voiceState)
 	elapsed := time.Since(started)
 	tmuxCalls := tmux.SubprocessStarts() - tmuxBefore
 	health.RecordStatusPass(elapsed, len(instances), tmuxCalls)
-	out.Stats = &session.ListStats{
+	return rows, &session.ListStats{
 		StatusPassMS:    elapsed.Milliseconds(),
 		TmuxCalls:       tmuxCalls,
 		Sessions:        len(instances),
 		CapturesSkipped: tmux.CaptureBatchSkips() - skipsBefore,
 	}
-	return out, nil
 }
 
 // staticSessionRow fills the stored fields only; no tmux or pane access.
@@ -188,29 +210,65 @@ func staticSessionRow(inst *session.Instance, instances []*session.Instance, pro
 // prints: the rows of instances, with the status pass for every one cached
 // does not mark and the transcript paths looked up here.
 func LiveSessionRows(ctx context.Context, profile string, instances, all []*session.Instance, cached map[*session.Instance]bool, stamps map[string]statedb.StatusStamp) []SessionRow {
-	return liveSessionRows(ctx, profile, instances, all, cached, session.ListedTranscriptPaths(instances), stamps)
+	return liveSessionRows(ctx, profile, instances, all, cached, session.ListedTranscriptPaths(instances), stamps, CurrentVoiceState())
+}
+
+// CurrentVoiceState polls the local voice daemon state file (current.json,
+// else mirror.json) read-only. Any missing, corrupt, stale or inactive file
+// yields nil without error.
+func CurrentVoiceState() *voicestate.State {
+	return voicestate.NewReader(voicestate.DefaultDir()).Poll()
+}
+
+// VoiceTargetInstance returns the single instance in instances that holds the
+// voice mic for st under profile, or nil when none or more than one matches.
+func VoiceTargetInstance(st *voicestate.State, profile string, instances []*session.Instance) *session.Instance {
+	if st == nil {
+		return nil
+	}
+	var match *session.Instance
+	for _, inst := range instances {
+		if inst == nil {
+			continue
+		}
+		if st.MatchesTarget(inst.ID, profile, inst.SSHHost, session.DefaultProfile) {
+			if match != nil {
+				return nil // two rows fit: no mark
+			}
+			match = inst
+		}
+	}
+	return match
 }
 
 // liveSessionRows refreshes each session's status and fills every field.
 // Callers warm the status caches first. all is the full row set parent paths
 // are recovered from; instances may be a subset of it.
-func liveSessionRows(ctx context.Context, profile string, instances, all []*session.Instance, cached map[*session.Instance]bool, transcripts map[*session.Instance]string, stamps map[string]statedb.StatusStamp) []SessionRow {
+func liveSessionRows(ctx context.Context, profile string, instances, all []*session.Instance, cached map[*session.Instance]bool, transcripts map[*session.Instance]string, stamps map[string]statedb.StatusStamp, voiceState *voicestate.State) []SessionRow {
 	rows := make([]SessionRow, len(instances))
+	// One config.toml check for the whole listing (session.HoldUserConfig).
+	defer session.HoldUserConfig()()
 	viewers := session.ViewersByTmuxSession(ctx, instances)
+	voiceTarget := VoiceTargetInstance(voiceState, profile, instances)
 	var pass session.StatusUpdatePass
-	for i, inst := range instances {
+	// The status checks are the CPU-heavy part and independent per session, so
+	// they run on a pool; rows are then built in order from the settled state.
+	substates := make([]string, len(instances))
+	session.ForEachInstanceParallel(instances, func(i int, inst *session.Instance) {
 		// Listings need live status, not native-session discovery.
 		if !cached[inst] {
 			_ = pass.UpdateStatusOnly(inst)
 		}
 		// The substate read is this pass's one pane capture and can settle
 		// the status (hook lag): take it before the status.
-		substate := ""
 		if !cached[inst] {
-			substate = string(inst.Substate())
+			substates[i] = string(inst.Substate())
 		} else {
-			substate = string(inst.HistoricalSubstate())
+			substates[i] = string(inst.HistoricalSubstate())
 		}
+	})
+	for i, inst := range instances {
+		substate := substates[i]
 		row := staticSessionRow(inst, all, profile, transcripts)
 		row.StatusSource = listedStatusSource(inst, cached[inst])
 		row.Substate = substate
@@ -227,6 +285,9 @@ func liveSessionRows(ctx context.Context, profile string, instances, all []*sess
 		row.Supersedes = inst.Supersedes
 		lastActivity := inst.DisplayLastActivityTime()
 		row.LastActivityAt = lastActivity.Format(time.RFC3339Nano)
+		if attached := inst.GetLastAccessedAtThreadSafe(); !attached.IsZero() {
+			row.LastAccessedAt = attached.Format(time.RFC3339Nano)
+		}
 		row.WaitingSince = ListedWaitingSince(row.Status, inst.ID, stamps, lastActivity)
 		if tmuxSess := inst.GetTmuxSession(); tmuxSess != nil {
 			row.TmuxSession = tmuxSess.Name
@@ -238,6 +299,9 @@ func liveSessionRows(ctx context.Context, profile string, instances, all []*sess
 			row.ModelID = modelInfo.ModelID
 			row.Model = modelInfo.ModelID
 			row.ModelVersion = modelInfo.Version
+		}
+		if voiceTarget != nil && inst == voiceTarget {
+			row.VoiceTarget = true
 		}
 		rows[i] = row
 	}
@@ -298,12 +362,18 @@ func listedStatusSource(inst *session.Instance, cached bool) string {
 	return "live"
 }
 
-// listAllProfiles loads every profile's stored rows. A profile that fails to
-// open or load is skipped, as the CLI always did, but still counted.
-func listAllProfiles(in SessionListIn) (SessionListOut, error) {
+// listAllProfiles lists every profile with the single-profile row builder
+// (profileSessionRows), live status included when in.LiveStatus is set. A
+// profile that fails to open or load is skipped, as the CLI always did, but
+// still counted.
+func listAllProfiles(ctx context.Context, in SessionListIn) (SessionListOut, error) {
 	profiles, err := session.ListProfiles()
 	if err != nil {
 		return SessionListOut{}, &Error{Code: CodeStorage, Message: fmt.Sprintf("failed to list profiles: %v", err), Cause: err}
+	}
+	var voiceState *voicestate.State
+	if in.LiveStatus {
+		voiceState = CurrentVoiceState()
 	}
 	out := SessionListOut{ProfileCount: len(profiles), Profiles: []ProfileSessions{}, Sessions: []SessionRow{}}
 	for _, name := range profiles {
@@ -315,21 +385,41 @@ func listAllProfiles(in SessionListIn) (SessionListOut, error) {
 		if err != nil {
 			continue
 		}
-		if !in.IncludeSuperseded {
-			instances = session.VisibleInstances(instances)
-		}
-		all := instances
-		if in.ExcludeArchived {
-			instances = session.FilterInstancesByArchive(instances, false)
-		}
-		transcripts := session.ListedTranscriptPaths(instances)
-		ps := ProfileSessions{Profile: name, Sessions: make([]SessionRow, 0, len(instances))}
-		for _, inst := range instances {
-			ps.Sessions = append(ps.Sessions, staticSessionRow(inst, all, name, transcripts))
-		}
+		rows, _ := profileSessionRows(ctx, storage, name, instances, in, nil)
+		ps := ProfileSessions{Profile: name, Sessions: rows}
 		out.Profiles = append(out.Profiles, ps)
 	}
+	if in.LiveStatus {
+		applyVoiceTargetAcrossProfiles(voiceState, out.Profiles)
+	}
 	return out, nil
+}
+
+// applyVoiceTargetAcrossProfiles marks the single row across all listed
+// profiles that matches st, leaving every row unmarked when none or more than
+// one matches.
+func applyVoiceTargetAcrossProfiles(st *voicestate.State, profiles []ProfileSessions) {
+	if st == nil {
+		return
+	}
+	matchP, matchR := -1, -1
+	for pi := range profiles {
+		p := profiles[pi].Profile
+		for ri := range profiles[pi].Sessions {
+			r := &profiles[pi].Sessions[ri]
+			r.VoiceTarget = false
+			if st.MatchesTarget(r.ID, p, r.SSHHost, session.DefaultProfile) {
+				if matchP >= 0 {
+					profiles[matchP].Sessions[matchR].VoiceTarget = false
+					return
+				}
+				matchP, matchR = pi, ri
+			}
+		}
+	}
+	if matchP >= 0 {
+		profiles[matchP].Sessions[matchR].VoiceTarget = true
+	}
 }
 
 // parentProjectPath reports the parent path represented by the stored parent

@@ -26,8 +26,10 @@ exit 0
 		t.Fatal(err)
 	}
 	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
-	// The cleanup of SetServerAliveForTest leaves the verdict uncached, so the sweep probes the fake.
+	// The subtest's cleanup leaves the verdict uncached so the sweep probes the fake; the outer one clears what it caches.
+	tmux.SetServerAliveForTest(t, true)
 	t.Run("uncache_server_alive", func(t *testing.T) { tmux.SetServerAliveForTest(t, true) })
+	tmux.SeedSessionCacheForTest(t)
 	tmux.SeedPaneInfoCacheForTest(t, nil)
 	tmux.SeedWindowCacheForTest(t, nil)
 

@@ -46,7 +46,7 @@ reproduce in a container as [the repro workflow](skills/agent-deck/references/re
 
 ## Build and check exactly as CI does
 
-- Go 1.26.11 (from `go.mod`; the Makefile sets `GOTOOLCHAIN=go1.26.11`).
+- Go 1.26.12 (from `go.mod`; the Makefile sets `GOTOOLCHAIN=go1.26.12`).
 - Build `go build ./...` (or `make build`: runs `make css` first, downloads Tailwind to
   `~/.local/bin`). Then `gofmt -l .` prints nothing (worktree dirs aside) and `go vet ./...`
   passes, as the lefthook pre-commit hook checks. All safe on a host.
@@ -62,7 +62,10 @@ reproduce in a container as [the repro workflow](skills/agent-deck/references/re
 - Docs-only diffs skip the Go suite; the gate still reports. A release PR that changes only
   `CHANGELOG.md` and the `Version` line, on a base whose push `Go tests` run is green, skips
   the shards for a short `Version-only release check` (`.github/scripts/version-only-diff.sh`).
-  `pr-diffscope.yml` fails a PR touching more than 200 files.
+- A fix PR (title starts with `fix`, `bugfix` or `hotfix`, or it closes a `bug` issue) must
+  change a test file, and a changed Go test must fail on the merge base and pass on the head
+  (`.github/workflows/fix-regression-gate.yml`; details in step 4 of the
+  [contributor checklist](skills/agent-deck/references/contributing.md)).
 
 ## Where code lives
 
@@ -70,14 +73,29 @@ Map of packages and data flow: [docs/architecture.md](docs/architecture.md). Sho
 
 - `cmd/agent-deck/`: CLI entry point and subcommands (`main.go` dispatches them).
 - `internal/session/`: sessions, groups, profiles, tool presets, user config.
+  Session order has exactly two homes: `groups.go` (`SortInstancesByActionable`,
+  the `GroupSort*` modes, pin bands, `Order`) is the local comparator and is
+  applied to a display COPY by `Flatten` (`orderedForDisplay`); `remote_sort.go`
+  is its counterpart for `RemoteSessionInfo` rows, which carry no `Order` and no
+  pins. `group.Sessions` itself stays in stored `Order` — `MoveSessionUp/Down`
+  swap by slice position and renumber `Order`, so a mode-sorted tree would make
+  K/J move the wrong row. The TUI sort key (`sort_order`, default `alt+s`) only
+  sets the cached mode and stores it in `ui_state`
+  (`internal/ui/home_persist.go`); K/J is refused (with a footer message) while
+  a mode is active, because there is no manual order on screen to move within.
 - `internal/tmux/`: tmux layer, status detection. `internal/ui/`: TUI. `internal/web/`: web UI.
 - `internal/testutil/`: test isolation helpers. `tests/`: e2e, eval and CI script tests.
 - `skills/`: the product's agent skill. Its contributor workflow is
   [skills/agent-deck/references/contributing.md](skills/agent-deck/references/contributing.md)
   (not auto-loaded by any agent; read it before opening a PR).
-- User docs, all hand-edited (nothing generates them): `README.md`, `llms.txt`,
-  `llms-full.txt`, `site/index.html` (deployed by `pages.yml`), `docs/`,
-  `skills/agent-deck/references/`. A docs fact usually has copies in several of these.
+- User docs: `README.md`, `llms.txt`, `llms-full.txt`, `docs/`, `skills/agent-deck/references/`.
+  A docs fact usually has copies in several of these. Two files are generated, never
+  hand-edited: `docs/reference/cli.md` (every `--help`) and `docs/reference/config-keys.md`
+  (every `UserConfig` key); `make docs` rewrites them. The `Docs sync` check
+  (`go run ./tools/docsgen -check`) also fails when a doc names a command or flag the binary
+  lacks, a new config key is missing from the config reference, or a built-in tool has no row
+  in `docs/guide/tools.md`. The website (agent-deck.com, `pages.yml`) is built from these
+  files plus `website/`; see `website/README.md`.
 
 ## Conventions
 
@@ -122,8 +140,9 @@ Map of packages and data flow: [docs/architecture.md](docs/architecture.md). Sho
 - No issue yet: blank issues are off. Bugs, docs errors included, go through the bug form;
   features start as a Discussion. Questions: Discussions or Discord.
 - Security: the private route in [SECURITY.md](SECURITY.md), never a public issue or PR.
-- A ~3k-line diff without prior discussion gets flagged for a conversation first.
-  Max 5 open PRs per author.
+- Size: a first PR with more than 50 changed files, or more than 3,000 added lines outside
+  tests and docs, is returned unless its linked issue has the `size-ok` label. Agree the
+  shape in the issue first. Max 5 open PRs per author.
 
 ## Do not touch without asking first (in the issue, and wait for a yes before the PR)
 
@@ -150,9 +169,14 @@ A filled example: [contributing-pr-body-template.md](skills/agent-deck/reference
 - Checklist: check only what is true. Hot paths (list, status, session output, startup,
   tmux layer) need before/after timing.
 - Last line, matching the checked box:
-  `<!-- gate:ai=<human|assisted|authored> model=<name|unsure|none> intent=<yes|no> -->`
+  `<!-- gate:ai=<human|assisted|authored> model=<name|unsure|none> model_src=<session|env|reported|none> tool=<name> agent-deck=<version> intent=<yes|no> -->`.
+  `self-check.sh --pr-body` writes it; the older form without `model_src`, `tool` and
+  `agent-deck` is still accepted, and is the one to use until `--pr-body` exists in your checkout.
 - One problem per PR, branch `fix/...`, `feature/...`, `docs/...`, conventional commit
   messages (`fix: ...`, `docs: ...`), "Allow edits from maintainers" on.
+- Before opening, and before every push: `make pr-ready PR_BODY=pr-body.md` until it
+  says `ready` ([what it runs](skills/agent-deck/references/contributing.md#the-one-step-before-opening-make-pr-ready)).
+  It writes the `### pr-ready evidence` block `pr-check` requires.
 - Run `self-check.sh pr-body.md` and open only when it ends with `Ready to open`. With `.go`
   changes that means the in-container run; a docs-only diff gets there on the host. It
   diffs against `BASE_REF` (default `origin/main`). In a fork, `origin` is your fork:

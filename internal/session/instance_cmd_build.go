@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -21,14 +22,48 @@ import (
 // This ensures we always know the session ID for fork/restart features
 // Respects: CLAUDE_CONFIG_DIR, dangerous_mode from user config, and [shell].env_files
 func (i *Instance) buildClaudeCommand(baseCommand string) string {
+	return i.buildClaudeLaunchCommand(baseCommand, "", false)
+}
+
+// Decide which branch owns the prelude only after resolving a fresh fork.
+func (i *Instance) buildClaudeLaunchCommand(baseCommand, message string, fresh bool) string {
+	// A fresh restart must not re-run a fork's baked first-start command.
+	// Command keeps `... --session-id <child> --resume <parent> --fork-session`
+	// after the one-shot sentinel is consumed, and that string is not a custom
+	// wrapper (resumeRunsCustomCommand already excludes the same tokens).
+	// Rebuild a new conversation the way a bare "claude" session does.
+	if fresh && persistedClaudeSessionCommand(baseCommand) {
+		baseCommand = "claude"
+	}
+
+	// A custom command (anything but the plain "claude") gets the env
+	// prelude from buildClaudeCommandBody's custom-command branch.
+	// Adding it here too would run every env layer twice; with a
+	// "secret:NAME" value the second pass re-applies lower layers after the
+	// secret's one-time launch file was consumed, so a lower layer's value
+	// for the same key would win. Build the prelude exactly once.
+	if claudeCommandHasOwnEnvPrelude(i, baseCommand) {
+		return i.buildClaudeCommandBody(baseCommand, message, fresh)
+	}
 	envPrefix := i.buildEnvSourceCommand()
-	cmd := i.buildClaudeCommandWithMessage(baseCommand, "")
+	cmd := i.buildClaudeCommandBody(baseCommand, message, fresh)
 	return envPrefix + cmd
+}
+
+// claudeCommandHasOwnEnvPrelude reports whether buildClaudeCommandBody
+// takes its custom-command branch for baseCommand, which prepends
+// buildEnvSourceCommand itself. Mirrors that function's branch choice.
+func claudeCommandHasOwnEnvPrelude(i *Instance, baseCommand string) bool {
+	return IsClaudeCompatible(i.Tool) && baseCommand != "" && baseCommand != "claude"
 }
 
 // buildClaudeCommandWithMessage builds the command with optional initial message
 // Respects ClaudeOptions from instance if set, otherwise falls back to config defaults
 func (i *Instance) buildClaudeCommandWithMessage(baseCommand, message string) string {
+	return i.buildClaudeCommandBody(baseCommand, message, false)
+}
+
+func (i *Instance) buildClaudeCommandBody(baseCommand, message string, fresh bool) string {
 	if !IsClaudeCompatible(i.Tool) {
 		return baseCommand
 	}
@@ -95,11 +130,18 @@ func (i *Instance) buildClaudeCommandWithMessage(baseCommand, message string) st
 
 	// If baseCommand is just "claude", build the appropriate command
 	if baseCommand == "claude" {
-		// Build extra flags string from options (includes --add-dir if ParentProjectPath set)
-		extraFlags := i.buildClaudeExtraFlags(opts)
+		// Build extra flags string from options (includes --add-dir if ParentProjectPath set).
+		// A fresh restart has no conversation id yet, so the ordinary selector
+		// filter would keep a persisted --resume/--fork-session pair. Drop those
+		// here only; a first start still needs them.
+		extraFlags := i.buildClaudeExtraFlagsFresh(opts, fresh)
 
 		// Handle different session modes
-		switch opts.SessionMode {
+		mode := opts.SessionMode
+		if fresh {
+			mode = "new"
+		}
+		switch mode {
 		case "continue":
 			// Simple -c mode: continue last session.
 			//
@@ -232,10 +274,24 @@ func (i *Instance) buildClaudeCommandWithMessage(baseCommand, message string) st
 		// Startup query (#725, v1.7.67): appended as one shell-quoted
 		// positional arg so multi-word queries survive bash -c. Empty
 		// string means no suffix — do NOT emit empty quotes (claude would
-		// treat them as an empty prompt and block).
+		// treat them as an empty prompt and block). The "--" ends claude's
+		// options, so a query starting with '-' is still the prompt and a
+		// variadic flag in extraFlags cannot take it as a value.
 		startupQuerySuffix := ""
 		if i.StartupQuery != "" {
-			startupQuerySuffix = " " + shellescape.Quote(i.StartupQuery)
+			startupQuerySuffix = " -- " + shellescape.Quote(i.StartupQuery)
+			if i.wrapperAppendsAfterCommand() {
+				// A wrapper with text after {command} (#601) appends that
+				// text after the query, where a "--" would turn its options
+				// into extra operands. Keep the query as the last positional
+				// without "--"; a leading space keeps a query that starts
+				// with '-' from being read as an option. This is deliberate:
+				// only in this wrapper case, a query starting with '-' reaches
+				// claude with one extra leading space (" -p" for "-p"), an
+				// accepted change to the prompt text so the wrapper's own
+				// trailing flags stay options.
+				startupQuerySuffix = " " + shellescape.Quote(optionSafeOperand(i.StartupQuery))
+			}
 		}
 
 		var baseCmd string
@@ -409,11 +465,13 @@ func (i *Instance) interactiveShellEnv() []string {
 	plainShell := strings.TrimSpace(i.Command) == ""
 	var env []string
 	if plainShell {
-		env = append(env,
-			"AGENTDECK_INSTANCE_ID="+i.ID,
-			"AGENTDECK_PROFILE="+sessionProfileEnvValue(),
-			"AGENTDECK_TOOL="+i.Tool,
-			"AGENTDECK_TITLE="+identityOneLine(i.Title))
+		for _, kv := range i.agentDeckSessionEnv() {
+			// tmux new-session -e takes one line per value.
+			if name, value, _ := strings.Cut(kv, "="); name == "AGENTDECK_TITLE" {
+				kv = name + "=" + identityOneLine(value)
+			}
+			env = append(env, kv)
+		}
 	}
 	if i.Account != "" {
 		env = append(env, "AGENTDECK_ACCOUNT="+i.Account)
@@ -489,14 +547,21 @@ func (i *Instance) ensureProfileEnv() {
 	if i.tmuxSession == nil {
 		return
 	}
-	if i.Account != "" {
-		if err := i.tmuxSession.SetEnvironment("AGENTDECK_ACCOUNT", i.Account); err != nil {
+	var account, profile string
+	if i.Tool == "antigravity" {
+		// Match the launch prefix even when restarting from another profile.
+		account, profile = i.antigravityAccount(), i.antigravityProfile()
+	} else {
+		account, profile = i.Account, sessionProfileEnvValue()
+	}
+	if account != "" {
+		if err := i.tmuxSession.SetEnvironment("AGENTDECK_ACCOUNT", account); err != nil {
 			sessionLog.Warn("set_account_failed", slog.String("error", err.Error()))
 		}
 	} else if err := i.tmuxSession.UnsetEnvironment("AGENTDECK_ACCOUNT"); err != nil {
 		sessionLog.Warn("unset_account_failed", slog.String("error", err.Error()))
 	}
-	if err := i.tmuxSession.SetEnvironment("AGENTDECK_PROFILE", sessionProfileEnvValue()); err != nil {
+	if err := i.tmuxSession.SetEnvironment("AGENTDECK_PROFILE", profile); err != nil {
 		sessionLog.Warn("set_profile_failed", slog.String("error", err.Error()))
 	}
 }
@@ -622,14 +687,25 @@ func extraArgsSupplyModel(extraArgs []string) bool {
 // buildClaudeExtraFlags builds extra command-line flags string from ClaudeOptions
 // Also handles instance-level flags like --add-dir for subagent access
 func (i *Instance) buildClaudeExtraFlags(opts *ClaudeOptions) string {
+	return i.buildClaudeExtraFlagsFresh(opts, false)
+}
+
+// buildClaudeExtraFlagsFresh is buildClaudeExtraFlags for a launch that may be
+// an explicit fresh restart. fresh drops persisted session selectors; a first
+// start and a resume pass false.
+func (i *Instance) buildClaudeExtraFlagsFresh(opts *ClaudeOptions, fresh bool) string {
 	launchName := i.ClaudeLaunchName()
 	if opts != nil && ((opts.SessionMode == "continue" && i.recordedClaudeSessionID() == "") || (opts.SessionMode == "resume" && opts.ResumeSessionID == "" && i.recordedClaudeSessionID() == "")) {
 		launchName = "" // An interactive/latest selector has no bound target yet.
 	}
-	return i.buildClaudeExtraFlagsWithName(opts, launchName)
+	return i.buildClaudeExtraFlagsWithNameFresh(opts, launchName, fresh)
 }
 
 func (i *Instance) buildClaudeExtraFlagsWithName(opts *ClaudeOptions, launchName string) string {
+	return i.buildClaudeExtraFlagsWithNameFresh(opts, launchName, false)
+}
+
+func (i *Instance) buildClaudeExtraFlagsWithNameFresh(opts *ClaudeOptions, launchName string, fresh bool) string {
 	var flags []string
 
 	// Instance-level flags (not from ClaudeOptions)
@@ -762,8 +838,12 @@ func (i *Instance) buildClaudeExtraFlagsWithName(opts *ClaudeOptions, launchName
 	// pair) or any other session selector would win (Claude is last-wins) and
 	// fork that other conversation again on every restart. Such selectors are
 	// left out here; see stripStaleSessionSelectors for the exact rules. With
-	// no own id yet (first start) the tokens pass through unchanged.
+	// no own id yet (first start) the tokens pass through unchanged. A fresh
+	// restart also has no id, but must not keep them: dropClaudeSessionSelectors.
 	extraArgs := i.claudeExtraArgsForCommand()
+	if fresh {
+		extraArgs = dropClaudeSessionSelectors(i.ExtraArgs)
+	}
 	if launchName != "" {
 		extraArgs = withoutNameArgs(extraArgs)
 	}
@@ -788,7 +868,8 @@ func (i *Instance) buildGeminiCommand(baseCommand string) string {
 		return baseCommand
 	}
 
-	envPrefix := i.buildEnvSourceCommand()
+	// AGENTDECK_* on the command line, so the process has it from the start (#3451).
+	envPrefix := i.buildEnvSourceCommand() + i.agentDeckEnvExports()
 
 	// Determine if YOLO mode is enabled (per-session overrides global config)
 	yoloMode := false
@@ -876,7 +957,8 @@ func (i *Instance) buildOpenCodeCommand(baseCommand string) string {
 		return baseCommand
 	}
 
-	envPrefix := i.buildEnvSourceCommand()
+	// AGENTDECK_* on the command line, so the process has it from the start (#3451).
+	envPrefix := i.buildEnvSourceCommand() + i.agentDeckEnvExports()
 
 	// Resume through the stored launcher, including the explicit opencode2 alias.
 	if baseCommand == "opencode" {
@@ -1201,8 +1283,7 @@ func (i *Instance) buildCodexCommand(baseCommand string) string {
 	// in double quotes, inside which the shell still runs backticks and
 	// $(...) (a title of `x` printed "bash: x: command not found" at every
 	// spawn and lost the backticks). Same quoting as the passthrough branch.
-	agentdeckEnvPrefix := fmt.Sprintf("AGENTDECK_INSTANCE_ID=%s AGENTDECK_TITLE=%s AGENTDECK_TOOL=%s AGENTDECK_PROFILE=%s ",
-		shellescape.Quote(i.ID), shellescape.Quote(i.Title), i.Tool, shellescape.Quote(sessionProfileEnvValue()))
+	agentdeckEnvPrefix := i.agentDeckEnvAssignments(i.Tool)
 	envPrefix += agentdeckEnvPrefix
 
 	// Passthrough: if the tool is literally "codex" and user gave a custom command
@@ -1314,22 +1395,6 @@ func (i *Instance) buildCodexCommand(baseCommand string) string {
 //     would not be the subcommand's prompt.
 //
 // In each of those cases the caller keeps the existing behaviour unchanged.
-// redactEmbeddedSpawnPrompt removes a prompt that StartWithMessage deliberately
-// placed in a launch command. The process still receives the original command;
-// only the failure diagnostic uses this copy, so prompt delivery semantics stay
-// unchanged. Both current positional-prompt builders append shellescape.Quote.
-func redactEmbeddedSpawnPrompt(command, prompt string) string {
-	for _, candidate := range []string{prompt, strings.TrimSpace(prompt)} {
-		if candidate == "" {
-			continue
-		}
-		quoted := shellescape.Quote(candidate)
-		if strings.HasSuffix(command, " "+quoted) {
-			return strings.TrimSuffix(command, " "+quoted) + " '[prompt redacted]'"
-		}
-	}
-	return command
-}
 
 func (i *Instance) antigravityCommand() string {
 	command := strings.TrimSpace(i.Command)
@@ -1361,7 +1426,9 @@ func (i *Instance) buildAntigravityCommandWithPrompt(prompt string) (string, boo
 	if !antigravityBareLauncher(command) {
 		return command, false
 	}
-	return command + " --prompt-interactive " + shellescape.Quote(prompt), true
+	// One --prompt-interactive=<prompt> word: a prompt starting with '-' is
+	// the option's value, never an option of its own.
+	return i.appendSpawnPrompt(command+" --prompt-interactive=", prompt), true
 }
 
 // antigravityBareLauncher reports whether command is exactly one simple
@@ -1407,7 +1474,121 @@ func (i *Instance) buildCodexCommandWithPrompt(baseCommand, prompt string) (stri
 	if i.CodexSessionID != "" {
 		return command, false
 	}
-	return command + " " + shellescape.Quote(prompt), true
+	// A wrapper with text after {command} (#601) appends it after the
+	// prompt, where a "--" would make codex read it as a subcommand. Leave
+	// such a prompt to the typing path, as buildAntigravityCommandWithPrompt does.
+	if i.wrapperAppendsAfterCommand() {
+		return command, false
+	}
+	// "--" ends codex's options, so a prompt starting with '-' is the prompt.
+	return i.appendSpawnPrompt(command+" -- ", prompt), true
+}
+
+// wrapperAppendsAfterCommand reports whether the effective wrapper puts any
+// text after {command} (issue #601), which substituteWrapperCommand appends
+// after the built command. A closing quote around the placeholder does not
+// count: the command stays one word inside it. A wrapper without the
+// placeholder replaces the command, so it counts too.
+func (i *Instance) wrapperAppendsAfterCommand() bool {
+	wrapper := i.Wrapper
+	if wrapper == "" {
+		if toolDef := GetToolDef(i.Tool); toolDef != nil {
+			wrapper = toolDef.Wrapper
+		}
+	}
+	if strings.TrimSpace(wrapper) == "" {
+		return false
+	}
+	parts := strings.Split(wrapper, wrapperPlaceholder)
+	if len(parts) < 2 {
+		return true
+	}
+	return strings.Trim(strings.Join(parts[1:], ""), " \t\"'") != ""
+}
+
+// optionSafeOperand returns s with a leading space when it starts with '-',
+// so a command-line parser takes it as an operand, not an option.
+func optionSafeOperand(s string) string {
+	if strings.HasPrefix(s, "-") {
+		return " " + s
+	}
+	return s
+}
+
+// maxInlineSpawnPromptBytes caps a prompt carried inline in a launch command.
+// tmux sends a client command in one message of at most 16 KiB and rejects a
+// longer one with "command too long", so a prompt that rides the command line
+// (Codex's positional [PROMPT], agy's --prompt-interactive, the DeepSeek
+// headless task) failed to start the session at all once it neared that size.
+// The env prefix and flags around the prompt need room in the same budget.
+const maxInlineSpawnPromptBytes = 4 << 10
+
+// appendSpawnPrompt keeps short prompts inline and stages long ones only on
+// the host that will read them. Count shell quoting in the tmux budget.
+func (i *Instance) appendSpawnPrompt(command, prompt string) string {
+	inline := shellescape.Quote(prompt)
+	if len(inline) <= maxInlineSpawnPromptBytes || i.identityRunsElsewhere() {
+		return command + inline
+	}
+	if i.launchShellEnabled() {
+		switch filepath.Base(os.Getenv("SHELL")) {
+		case "fish", "csh", "tcsh":
+			// These launch shells do not support the POSIX read below.
+			return command + inline
+		}
+	}
+	file, err := writeSpawnPromptFile(i.ID, prompt)
+	if err != nil {
+		sessionLog.Warn("spawn_prompt_stage_failed", slog.Int("prompt_bytes", len(prompt)), slog.Any("error", err))
+		return command + inline
+	}
+	i.spawnPromptPath.Store(&file)
+	// Read before any part of the launch, so a service replay after consumption
+	// fails closed. A sentinel protects trailing newlines from command
+	// substitution. Expand the result as one argument without re-parsing it.
+	q := shellescape.Quote(file)
+	return `_ad_prompt=$(command -p cat < ` + q + ` && command -p rm -f -- ` + q +
+		` && printf .) || exit 1; ` + command + `"${_ad_prompt%.}"`
+}
+
+// Each launch owns a new file, so a retry cannot read an earlier launch's
+// text or lose its prompt to that launch's delayed cleanup.
+func writeSpawnPromptFile(instanceID, prompt string) (string, error) {
+	dir, err := runtimeDataPath("start-prompts")
+	if err != nil {
+		return "", err
+	}
+	if err := ensureNoSymlinkPath(dir); err != nil {
+		return "", err
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return "", err
+	}
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return "", err
+	}
+	info, err := os.Lstat(dir)
+	if err != nil {
+		return "", err
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0o700 {
+		return "", fmt.Errorf("prompt stage is not a private directory")
+	}
+	f, err := os.CreateTemp(dir, launchEnvFileStem(instanceID)+"-*.prompt")
+	if err != nil {
+		return "", err
+	}
+	if err = f.Chmod(0o600); err == nil {
+		_, err = f.WriteString(prompt)
+	}
+	if closeErr := f.Close(); err == nil {
+		err = closeErr
+	}
+	if err != nil {
+		_ = os.Remove(f.Name())
+		return "", err
+	}
+	return f.Name(), nil
 }
 
 // piAgentDeckSessionDirExpr returns a target-shell expression for the Pi session
@@ -1457,6 +1638,17 @@ func (i *Instance) consumeForkStartCommand() string {
 	}
 	i.IsForkAwaitingStart = false
 	return command
+}
+
+// consumeClaudeForkStartCommand returns a Claude fork's first-start command:
+// the env prelude every other Claude launch gets (buildEnvSourceCommand: env
+// files, init_script, group/tool/conductor env, the telegram and job-dir
+// strips, the identity export) in front of the fork command
+// buildClaudeForkCommandForTarget baked, which has none of its own (#3359).
+// The prelude is built here, at start, like the fresh-start and resume
+// builders do, so it sees the instance as it is when it runs.
+func (i *Instance) consumeClaudeForkStartCommand() string {
+	return i.buildEnvSourceCommand() + i.consumeForkStartCommand()
 }
 
 // cursorTrustWorkspacePath returns the workspace path Cursor should trust for
@@ -1518,7 +1710,8 @@ func (i *Instance) buildCursorCommand(baseCommand string, continuePrev bool) str
 		return baseCommand
 	}
 
-	envPrefix := i.buildEnvSourceCommand()
+	// AGENTDECK_* on the command line, so the process has it from the start (#3451).
+	envPrefix := i.buildEnvSourceCommand() + i.agentDeckEnvExports()
 	cmd := strings.TrimSpace(baseCommand)
 	if isDefaultCursorInvocation(cmd) {
 		cmd = GetToolCommand("cursor")
@@ -1539,7 +1732,8 @@ func (i *Instance) buildCopilotCommand(baseCommand string) string {
 		return baseCommand
 	}
 
-	envPrefix := i.buildEnvSourceCommand()
+	// AGENTDECK_* on the command line, so the process has it from the start (#3451).
+	envPrefix := i.buildEnvSourceCommand() + i.agentDeckEnvExports()
 
 	if baseCommand != "copilot" {
 		return envPrefix + baseCommand
@@ -1554,9 +1748,15 @@ func (i *Instance) buildCopilotCommand(baseCommand string) string {
 // fork's baked command (buildClaudeResumeCommand). The restart token asks it
 // too: such a command may pick a config dir the hooks are not in.
 func (i *Instance) resumeRunsCustomCommand() bool {
-	return i.Command != "" && i.Command != "claude" &&
-		!commandHasToken(i.Command, "--fork-session") &&
-		!commandHasToken(i.Command, "--session-id")
+	return i.Command != "" && i.Command != "claude" && !persistedClaudeSessionCommand(i.Command)
+}
+
+// persistedClaudeSessionCommand reports a fork's baked first-start command, or
+// any other persisted command that already names a conversation. A custom
+// wrapper does not carry these tokens.
+func persistedClaudeSessionCommand(command string) bool {
+	return command != "" && command != "claude" &&
+		(commandHasToken(command, "--fork-session") || commandHasToken(command, "--session-id"))
 }
 
 // buildClaudeResumeCommand builds the claude resume command with proper config options

@@ -5,7 +5,7 @@ import (
 	"time"
 )
 
-// Clears the cache by hand: invalidateCache would force the capture this helper detects.
+// Clear the cached frame to distinguish a fresh capture from a cached result.
 func pollCaptured(t *testing.T, s *Session) (string, bool) {
 	t.Helper()
 	s.cacheMu.Lock()
@@ -58,8 +58,8 @@ func TestGetStatusSkipsCaptureForUnchangedPromptPane(t *testing.T) {
 				}
 			}
 
-			// Every send primitive calls invalidateCache, and a cached window_activity can predate the write.
-			s.invalidateCache()
+			// Match the post-send invalidation used by the send primitives.
+			s.invalidateAfterSend()
 			if _, captured = pollCaptured(t, s); !captured {
 				t.Fatal("poll after agent-deck wrote to the pane skipped the capture")
 			}

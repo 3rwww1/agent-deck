@@ -32,6 +32,7 @@ import (
 	"github.com/asheshgoplani/agent-deck/internal/menudata"
 	"github.com/asheshgoplani/agent-deck/internal/optiming"
 	"github.com/asheshgoplani/agent-deck/internal/provider"
+	"github.com/asheshgoplani/agent-deck/internal/remotechat"
 	"github.com/asheshgoplani/agent-deck/internal/reportloop"
 	"github.com/asheshgoplani/agent-deck/internal/safego"
 	"github.com/asheshgoplani/agent-deck/internal/session"
@@ -257,7 +258,7 @@ type Home struct {
 
 	// headless is true when running `web --no-tui`: no bubbletea loop ever
 	// boots, so the in-memory instances/groupTree are never populated by the
-	// TUI's loadSessions cycle. The WebMutator hydrates them from storage on
+	// TUI's session load cycle (sessionLoadCmd). The WebMutator hydrates them from storage on
 	// each mutation instead (#1397). In live-TUI mode this stays false and the
 	// bubbletea loop owns this state.
 	headless bool
@@ -304,6 +305,8 @@ type Home struct {
 	agentsPanel          *AgentsPanel          // Agents tab: adopted agents, grouped by machine
 	deadLetterPanel      *DeadLetterPanel      // Inspect, retry, and explicitly purge delivery failures
 	todosPanel           *TodosPanel           // The owner's to-do list (hotkeyTodos)
+	remoteChatView       *RemoteChatView       // Chat mode for a remote session (hotkeyRemoteChat, #3404)
+	remoteChat           remoteChatState       // Chat engines and their lifecycle (home_remote_chat.go)
 	triggersPanel        *TriggersPanel        // What wakes which session (#2702); read-only in P1
 	// Triggers read model (triggers_live.go). A background tick reads the
 	// state DB's triggers_rev stamp and reloads only when it moved; the
@@ -399,6 +402,9 @@ type Home struct {
 	groupScope          string                 // Limit TUI to a specific group path ("" = all groups)
 	initialSelect       string                 // Session ID or title to preselect on first load (#709). Does NOT scope groups.
 	initialSelectDone   bool                   // Guard so preselection only fires once
+	startupNotices      []string               // Warnings for the footer once sessions first load (AddStartupNotice)
+	webAccessNotice     WebAccessNotice        // Web owner-auth line on its own footer row until Esc (SetWebAccessNotice)
+	logSecrets          []string               // Never written to the debug log, for the life of the TUI (redactLog)
 	previewMode         PreviewMode            // What to show in preview pane (both, output-only, analytics-only)
 	groupViewMode       session.GroupViewMode  // List partition: normal, active-on-top, populated-on-top (cycled by hotkey 't')
 	timeFilter          session.TimeFilterMode // Recency filter: all, today, 3 days, 7 days, 30 days (cycled by hotkey '*')
@@ -406,15 +412,29 @@ type Home struct {
 	compactSidebar      bool                   // Narrow session rail; manual split resizing opts out
 	embeddedLayout      bool                   // Embedded terminal layout; false preserves classic interaction
 	sidebarDensity      string                 // Embedded sidebar rows per session: full (3), compact (2), minimal (1), auto
-	err                 error
-	errTime             time.Time  // When error occurred (for auto-dismiss)
-	isReloading         bool       // Visual feedback during auto-reload
-	initialLoading      bool       // True until first loadSessionsMsg received (shows splash screen)
-	isQuitting          bool       // True when user pressed q, shows quitting splash
-	restartRequested    bool       // True when the quit sequence should end in an in-place exec (restart.go)
-	reloadVersion       uint64     // Incremented on each reload to prevent stale background saves
-	reloadMu            sync.Mutex // Protects reloadVersion, isReloading, and lastLoadMtime for thread-safe access
-	lastLoadMtime       time.Time  // File mtime when we last loaded (for external change detection)
+	// sortModeOverride is the within-group sort mode chosen with the sort key
+	// (restored from ui_state). Empty means "use config.toml's group_sort". It
+	// is re-asserted on every rebuild because a config reload (settings save,
+	// onboarding, plugin/MCP edits) reapplies group_sort to the shared cache.
+	sortModeOverride      string
+	nextSortRefresh       time.Time
+	err                   error
+	errTime               time.Time  // When error occurred (for auto-dismiss)
+	isReloading           bool       // Visual feedback during auto-reload
+	storageReloadInFlight bool       // Mirrors lastFinishedLoadSeq < storageReloadGateSeq (issue #3420)
+	storageReloadDirty    bool       // Coalesces invalidations arriving during an in-flight watcher reload into one trailing reload
+	storageReloadGateSeq  uint64     // Sequence of the load that owns the watcher reload gate; only a watcher reload (or a load superseding one) arms it
+	lastStartedLoadSeq    uint64     // Monotonic sequence of every full load start
+	lastFinishedLoadSeq   uint64     // Highest sequence whose completion has been delivered
+	initialLoading        bool       // True until first loadSessionsMsg received (shows splash screen)
+	isQuitting            bool       // True when user pressed q, shows quitting splash
+	restartRequested      bool       // True when the quit sequence should end in an in-place exec (restart.go)
+	reloadVersion         uint64     // Incremented on each reload to prevent stale background saves
+	reloadMu              sync.Mutex // Protects reloadVersion, isReloading, and lastLoadMtime for thread-safe access
+	lastLoadMtime         time.Time  // File mtime when we last loaded (for external change detection)
+
+	// Optional test seam notified when sessionLoadCmd constructs a load command (nil in production).
+	onSessionLoadCmd func(tea.Cmd)
 
 	// Session reference pick/drop (ASK-111, session_ref_pick.go).
 	sessionRef sessionRefState
@@ -577,6 +597,11 @@ type Home struct {
 	// Optional in-memory web menu data sink for web mode.
 	webMenuData   *menudata.MemoryMenuData
 	webMenuDataMu sync.RWMutex
+	// webSentPrompts is each session's LatestPrompt as publishWebSessionStates
+	// last sent it, so a status pass that changed only a prompt still
+	// publishes (webLatestPromptsChanged). Guarded by webSentPromptsMu.
+	webSentPrompts   map[string]string
+	webSentPromptsMu sync.Mutex
 
 	// System theme watcher (active when theme="system"; nil otherwise)
 	themeWatcher *ThemeWatcher
@@ -649,6 +674,10 @@ type Home struct {
 	// updateTimerEnsureStarted is set once this TUI has asked for the
 	// update timer to be installed or healed (#2472): once per process.
 	updateTimerEnsureStarted bool
+	// updateTimerRepointStarted is set once this TUI has asked the timer
+	// heal while automatic updates were off (maybeRepointUpdateTimer): once
+	// per process, and apart from updateTimerEnsureStarted.
+	updateTimerRepointStarted bool
 	// autoRestartLoggedAt rate-limits the "waiting for idle" log line.
 	autoRestartLoggedAt time.Time
 	// autoRestartHoldUntil pauses the auto path after the pre-arm check of
@@ -805,6 +834,11 @@ type Home struct {
 	// false: today's select-only behavior. See sessionCreatedMsg handling.
 	attachOnCreate bool
 
+	// searchRemoteSessions adds remote sessions to the `/` search (config.toml
+	// [ui] search_remote_sessions, default false). Read at startup and again
+	// when the settings panel saves.
+	searchRemoteSessions bool
+
 	// viewModeOpts tunes the `t` view-mode partition from config.toml [ui]
 	// (active_includes_idle, #2452). Zero value: today's split.
 	viewModeOpts session.ViewModeOptions
@@ -938,6 +972,8 @@ type Home struct {
 	// nil means a real SSHRunner; tests inject stubs to prove delivery
 	// timing without ssh.
 	newRemoteFetchRunner func(name string, rc session.RemoteConfig) remoteFetchRunner
+	// tailscalePeersFn replaces session.LoadTailscalePeers in tests.
+	tailscalePeersFn func(ctx context.Context) session.TailscalePeers
 	// remoteActionStarted records when each remote action was requested
 	// (keyed by remote, verb and target) so its footer line can report the
 	// time from keypress to the remote's confirmation, the number that
@@ -1213,6 +1249,11 @@ type Home struct {
 	welcomeImportKnown bool
 	// onboardingCmds are queued by the overlay and handed out by Update.
 	onboardingCmds []tea.Cmd
+
+	// Chat mode test seams (home_remote_chat.go): a nil dial is
+	// dialRemoteChat; zero options are the engine defaults.
+	remoteChatDial       remoteChatDialer
+	remoteChatEngineOpts remotechat.EngineOptions
 }
 
 // reloadState preserves UI state during storage reload
@@ -1233,6 +1274,11 @@ type uiState struct {
 	ActiveFilterHideStopped bool   `json:"active_filter_hide_stopped,omitempty"`
 	GroupViewMode           int    `json:"group_view_mode,omitempty"`
 	TimeFilterMode          int    `json:"time_filter_mode,omitempty"`
+	// SortMode is the within-group sort mode chosen with the sort key: one of
+	// session.GroupSort* (follow config when absent). It is a view preference of
+	// this machine, so it lives here rather than in config.toml, and it is
+	// what makes the choice survive a restart without editing the config.
+	SortMode string `json:"sort_mode,omitempty"`
 	// Collapsed remote headers, keyed like Item.Path. Local group folds live in
 	// groupTree, which is persisted separately by saveGroupState; remote groups
 	// are synthetic UI rows and have no home there.
@@ -1269,6 +1315,39 @@ type selectedItemIdentity struct {
 	remoteName      string
 	remoteSessionID string
 	remoteGroupPath string
+}
+
+// sortModeBlocksReorder refuses a manual reorder (K/J) while the list is
+// ordered by a sort mode. The move functions renumber Instance.Order or write
+// the remote overlay, so allowing it would change an order the user cannot see
+// — it only shows up after switching back to manual. It says why in the footer
+// and reports true so the caller stops.
+func (h *Home) sortModeBlocksReorder() bool {
+	// A config reload (a settings save) reapplies group_sort without rebuilding,
+	// so the cached mode can be stale here; re-assert the choice first, or K
+	// would be allowed while the screen still shows the overridden order.
+	h.applySortModeOverride()
+	mode := session.CurrentGroupSortMode()
+	if mode == session.GroupSortCreation {
+		return false
+	}
+	label := session.GroupSortModeLabel(mode)
+	if key := h.actionKey(hotkeySortOrder); key != "" {
+		h.setNotice("sorted by %s: press %s for manual sort to reorder", label, key)
+	} else {
+		h.setNotice("sorted by %s: switch to manual sort to reorder", label)
+	}
+	return true
+}
+
+// applySortModeOverride re-asserts the sort mode chosen with the sort key
+// after anything reloaded config.toml (LoadUserConfig reapplies group_sort to
+// the shared cache). Called from every flat-items rebuild, which is also when
+// the order it controls is drawn, so the choice can never be quietly lost.
+func (h *Home) applySortModeOverride() {
+	if h.sortModeOverride != "" && session.CurrentGroupSortMode() != h.sortModeOverride {
+		session.SetGroupSortMode(h.sortModeOverride)
+	}
 }
 
 func (h *Home) saveToolVisibilityConfig() error {
@@ -1347,11 +1426,13 @@ func (h *Home) attachOptions(sess *tmux.Session) tmux.AttachOptions {
 // from, through the live attach's notice sink (tmux.ShowAttachNotice). Only
 // this attach sets OnCtrlV; the CLI attach a remote attach runs on the box
 // (#2775) never does.
-func withSSHPasteHint(opts tmux.AttachOptions, tool string, pane func() string, notice func(string)) tmux.AttachOptions {
-	if hint := session.NewSSHPasteHint(tool, pane, notice); hint != nil {
-		opts.OnCtrlV = hint.CtrlV
+func withSSHPasteHint(opts tmux.AttachOptions, tool string, pane func() string, notice func(string)) (tmux.AttachOptions, func()) {
+	hint := session.NewSSHPasteHint(tool, pane, notice)
+	if hint == nil {
+		return opts, func() {}
 	}
-	return opts
+	opts.OnCtrlV = hint.CtrlV
+	return opts, hint.Stop
 }
 
 func (h *Home) setHotkeys(bindings map[string]string) {
@@ -1526,6 +1607,9 @@ func (h *Home) openShellHere(inst *session.Instance) tea.Cmd {
 }
 
 func (h *Home) openRemoteShellHere(remoteName, sessionID string) tea.Cmd {
+	if cmd, refused := h.refuseOfflineAttach(remoteName); refused {
+		return cmd
+	}
 	mode := resolveShellSplitMode()
 	if mode != session.ShellSplitITerm {
 		return h.attachRemoteSessionWithShell(remoteName, sessionID, mode)
@@ -1662,7 +1746,7 @@ func (h *Home) setError(err error) {
 		h.errTime = time.Now()
 		// Footer errors are otherwise invisible in debug.log, making
 		// post-hoc diagnosis of failed UI actions impossible.
-		uiLog.Error("ui_error", slog.String("err", err.Error()))
+		uiLog.Error("ui_error", slog.String("err", h.redactLog(err.Error())))
 	}
 }
 
@@ -1697,6 +1781,15 @@ func (h *Home) beginAttachReturnGrace(now time.Time) {
 	h.lastNavigationTime = now
 	h.isNavigating = true
 	h.navigationHotUntil.Store(now.Add(attachReturnHotDuration).UnixNano())
+}
+
+// attachReturnTerminalCmds is what every message that brings the TUI back
+// from an attach returns, extra commands included: tmux detach-client resets
+// mouse reporting, and SIGWINCH through nested SSH is late or lost (#936), so
+// the size is polled. Legacy keyboard reporting is restored earlier, in the
+// exec callback (restoreKeyboardAfterExec), so no handler can skip it.
+func attachReturnTerminalCmds(extra ...tea.Cmd) tea.Cmd {
+	return tea.Batch(append([]tea.Cmd{tea.EnableMouseCellMotion, tea.WindowSize()}, extra...)...)
 }
 
 // Status-sweep cadence (issue #1366). The sweep normally runs every
@@ -1789,10 +1882,11 @@ func (h *Home) backgroundStatusUpdate() {
 		defer sod.Finish(opID)
 	}
 
-	// Refresh tmux session cache
+	// Refresh the tmux session, window and pane caches. Without a control
+	// pipe this is one batched tmux client, reused when the web menu pass or
+	// the live-pipe reconciler took one within PollCacheReuseAge (#3419).
 	refreshStart := time.Now()
-	tmux.RefreshExistingSessions()
-	tmux.RefreshPaneInfoCache()
+	tmux.RefreshPollCaches(tmux.PollCacheReuseAge)
 	refreshDur := time.Since(refreshStart)
 	if refreshDur > 100*time.Millisecond {
 		perfLog.Warn("slow_refresh", slog.Duration("duration", refreshDur))
@@ -2093,9 +2187,13 @@ func (h *Home) backgroundStatusUpdate() {
 		}
 	}
 
-	// Invalidate cache if status changed
+	// Invalidate cache if status changed. A pass that changed only a latest
+	// prompt (the session stays running under fresh hooks) publishes too, or
+	// the web keeps the old prompt until the next full rebuild.
 	if statusChanged.Load() {
 		h.cachedStatusCounts.valid.Store(false)
+		h.publishWebSessionStates(instances)
+	} else if h.webLatestPromptsChanged(instances) {
 		h.publishWebSessionStates(instances)
 	}
 	h.refreshSessionRenderSnapshot(instances)
@@ -2314,6 +2412,9 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		h.todosPanel.HandleResult(msg)
 		return h, nil
 
+	case remoteChatTickMsg:
+		return h, h.remoteChatView.HandleTick(msg)
+
 	case askPollMsg, askSeenMsg, askDeliveredMsg, askCancelledMsg, askTickMsg, askCloseMsg:
 		return h, h.askDialog.HandleMsg(msg, func() bool { return h.canShowAsk(time.Now()) })
 
@@ -2345,6 +2446,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			h.deadLetterPanel.SetSize(msg.Width, msg.Height)
 		}
 		h.todosPanel.SetSize(msg.Width, msg.Height)
+		h.remoteChatView.SetSize(msg.Width, msg.Height)
 		if h.triggersPanel != nil {
 			h.triggersPanel.SetSize(msg.Width, msg.Height)
 		}
@@ -2587,14 +2689,31 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		return h, tea.Batch(h.fetchPreview(inst, key, winIdx), h.scheduleEmbeddedRefresh())
 
 	case loadSessionsMsg:
-		if msg.loadSequence != 0 && (msg.loadSequence != h.sessionLoadSequence || msg.loadWatcher != h.storageWatcher) {
-			return h, nil
+		if msg.loadSequence > h.lastFinishedLoadSeq {
+			h.lastFinishedLoadSeq = msg.loadSequence
 		}
-		if msg.watcherTicket != nil && h.storageWatcher != nil && !h.storageWatcher.current(*msg.watcherTicket) {
+		h.storageReloadInFlight = h.lastFinishedLoadSeq < h.storageReloadGateSeq
+		trailingReload := false
+		if !h.storageReloadInFlight {
+			trailingReload = h.storageReloadDirty
+			h.storageReloadDirty = false
+		}
+		staleSeq := msg.loadSequence != 0 && msg.loadSequence != h.sessionLoadSequence
+		staleWatcher := msg.loadSequence != 0 && msg.loadWatcher != h.storageWatcher
+		staleTicket := msg.watcherTicket != nil && h.storageWatcher != nil && !h.storageWatcher.current(*msg.watcherTicket)
+		if staleSeq || staleWatcher || staleTicket {
+			if !h.storageReloadInFlight {
+				h.reloadMu.Lock()
+				h.isReloading = false
+				h.reloadMu.Unlock()
+				if trailingReload {
+					return h, h.startWatcherReload()
+				}
+			}
 			return h, nil
 		}
 		if msg.watcherTicket != nil && h.storageWatcher != nil {
-			h.storageWatcher.acknowledge(*msg.watcherTicket, msg.persistedSnapshot, msg.err == nil)
+			h.storageWatcher.acknowledgeWithSignal(*msg.watcherTicket, msg.persistedSnapshot, msg.err == nil, !trailingReload)
 		}
 		// Clear loading indicators and store file mtime for external change detection
 		h.reloadMu.Lock()
@@ -2787,7 +2906,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 					}
 				}
 			}
-			h.search.SetItems(h.instances)
+			h.refreshSearchItems()
 
 			// Re-apply pending title changes that were lost during reload.
 			// This happens when a rename's save was skipped (isReloading=true)
@@ -2846,6 +2965,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 				h.syncViewport()
 			} else {
 				h.rebuildFlatItems()
+				h.applyStartupNotice()
 				// #709: --select takes precedence over the persisted cursor for
 				// the very first load so users land on the session they asked for.
 				if h.applyInitialSelection() {
@@ -2888,6 +3008,32 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 			// Pick up where the process we were exec'd from left off.
 			if firstLoad {
+				if msg.initialCosts != nil {
+					h.costRefreshTime = time.Now()
+					h.costToday.Store(msg.initialCosts.today)
+					h.costYesterday.Store(msg.initialCosts.yesterday)
+					h.costWeek.Store(msg.initialCosts.week)
+					h.costLastWeek.Store(msg.initialCosts.lastWeek)
+					h.costThisMonth.Store(msg.initialCosts.thisMonth)
+					h.costLastMonth.Store(msg.initialCosts.lastMonth)
+					h.costProjected.Store(msg.initialCosts.projected)
+				}
+				if msg.initialPreviewFetched && msg.initialPreviewKey != "" {
+					h.previewCacheMu.Lock()
+					h.previewCacheTime[msg.initialPreviewKey] = time.Now()
+					if msg.initialPreviewErr == nil {
+						h.previewCache[msg.initialPreviewKey] = expandTabs(msg.initialPreviewContent)
+					}
+					h.previewCacheMu.Unlock()
+				}
+				h.refreshAgentsPanel()
+				if msg.initialTriggers != nil {
+					if cmd := h.handleTriggersMsg(*msg.initialTriggers); cmd != nil {
+						detectionCmds = append(detectionCmds, cmd)
+					}
+				} else if cmd := h.triggersPollCmd(); cmd != nil {
+					detectionCmds = append(detectionCmds, cmd)
+				}
 				if cmd := h.applyRestartHandoff(); cmd != nil {
 					detectionCmds = append(detectionCmds, cmd)
 				}
@@ -2896,18 +3042,41 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 				}
 			}
 			// Trigger immediate preview fetch for initial selection (mutex-protected)
+			var followUpCmds []tea.Cmd
+			followUpCmds = append(followUpCmds, detectionCmds...)
 			if selected := h.getSelectedSession(); selected != nil {
-				h.previewCacheMu.Lock()
-				h.previewFetchingID = selected.ID
-				h.previewCacheMu.Unlock()
-				// Batch preview fetch with any OpenCode detection commands
-				allCmds := append(detectionCmds, h.fetchPreview(selected, selected.ID, -1))
-				return h, tea.Batch(allCmds...)
+				if !(msg.initialPreviewFetched && msg.initialPreviewKey == selected.ID) {
+					h.previewCacheMu.Lock()
+					h.previewFetchingID = selected.ID
+					h.previewCacheMu.Unlock()
+					followUpCmds = append(followUpCmds, h.fetchPreview(selected, selected.ID, -1))
+				}
 			}
-			// No selection, but still run detection commands if any
-			if len(detectionCmds) > 0 {
-				return h, tea.Batch(detectionCmds...)
+			if trailingReload {
+				followUpCmds = append(followUpCmds, h.startWatcherReload())
 			}
+			if len(followUpCmds) == 1 {
+				return h, followUpCmds[0]
+			}
+			if len(followUpCmds) > 1 {
+				return h, tea.Batch(followUpCmds...)
+			}
+			return h, nil
+		}
+		var errCmds []tea.Cmd
+		if firstLoad {
+			if cmd := h.triggersPollCmd(); cmd != nil {
+				errCmds = append(errCmds, cmd)
+			}
+		}
+		if trailingReload {
+			errCmds = append(errCmds, h.startWatcherReload())
+		}
+		if len(errCmds) == 1 {
+			return h, errCmds[0]
+		}
+		if len(errCmds) > 1 {
+			return h, tea.Batch(errCmds...)
 		}
 		return h, nil
 
@@ -2980,7 +3149,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Add to existing group tree instead of rebuilding
 			h.groupTree.AddSession(msg.instance)
 			h.rebuildFlatItems()
-			h.search.SetItems(h.instances)
+			h.refreshSearchItems()
 
 			// Auto-select the new session
 			for i, item := range h.flatItems {
@@ -3083,7 +3252,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// Add to existing group tree instead of rebuilding
 			h.groupTree.AddSession(msg.instance)
 			h.rebuildFlatItems()
-			h.search.SetItems(h.instances)
+			h.refreshSearchItems()
 
 			// Auto-select the forked session
 			for i, item := range h.flatItems {
@@ -3179,7 +3348,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		h.rebuildFlatItems()
 		// Update search items
-		h.search.SetItems(h.instances)
+		h.refreshSearchItems()
 		// Undoable: record the pending sweep before the row goes, so a crash
 		// after the delete still leaves it for the startup reconcile.
 		if deletedInstance != nil {
@@ -3309,7 +3478,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// Add to group tree and rebuild
 		h.groupTree.AddSession(msg.instance)
 		h.rebuildFlatItems()
-		h.search.SetItems(h.instances)
+		h.refreshSearchItems()
 
 		// Move cursor to restored session
 		for i, item := range h.flatItems {
@@ -3699,13 +3868,18 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if h.remoteLatency == nil {
 			h.remoteLatency = make(map[string]session.RemoteLatency)
 		}
+		// A host whose probe failed last time and answers now is back.
+		var backUp []string
 		for name, lat := range msg.latencies {
+			if prev, ok := h.remoteLatency[name]; ok && prev.Offline && !lat.Offline {
+				backUp = append(backUp, name)
+			}
 			h.remoteLatency[name] = lat
 		}
 		h.lastRemoteLatencyFetch = time.Now()
 		h.remoteLatencyFetchBusy = false
 		h.remoteLatencyMu.Unlock()
-		return h, nil
+		return h, h.resumeRemotesBackOnline(backUp)
 
 	case remoteUpdatedMsg:
 		if msg.err != nil {
@@ -3732,6 +3906,11 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// fetch says.
 			return h, h.remoteOutcomeUnknown(msg.remoteName)
 		}
+		if session.IsRemoteTimedOut(msg.err) {
+			// The deadline expired while the remote may have been
+			// half-way through kill-then-unlink: not a failure.
+			return h, h.remoteOutcomeSlow(msg.remoteName)
+		}
 		if msg.err != nil {
 			h.setError(fmt.Errorf("failed to delete '%s' on %s: %w", msg.title, msg.remoteName, msg.err))
 			return h, nil
@@ -3748,12 +3927,15 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			// fetch says.
 			return h, h.remoteOutcomeUnknown(msg.remoteName)
 		}
+		if session.IsRemoteTimedOut(msg.err) {
+			return h, h.remoteOutcomeSlow(msg.remoteName)
+		}
 		if msg.err != nil {
 			h.setError(fmt.Errorf("failed to remove '%s' on %s: %w", msg.title, msg.remoteName, msg.err))
 			return h, nil
 		}
 		h.dropRemoteSession(msg.remoteName, msg.sessionID)
-		h.setError(fmt.Errorf("removed '%s' from the registry on %s%s", msg.title, msg.remoteName, h.remoteActionTook(msg.remoteName, "remove", msg.sessionID)))
+		h.setNotice("removed '%s' from the registry on %s%s", msg.title, msg.remoteName, h.remoteActionTook(msg.remoteName, "remove", msg.sessionID))
 		return h, h.fetchRemoteSessions
 
 	case remoteSessionClosedMsg:
@@ -3762,10 +3944,18 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if session.IsRemoteInterrupted(msg.err) {
 			return h, h.remoteOutcomeUnknown(msg.remoteName)
 		}
+		if session.IsRemoteTimedOut(msg.err) {
+			// A close that was already delivering its kill is not a
+			// failure either; the listing decides.
+			return h, h.remoteOutcomeSlow(msg.remoteName)
+		}
 		if msg.err != nil {
 			h.setError(fmt.Errorf("failed to close '%s' on %s: %w", msg.title, msg.remoteName, msg.err))
 			return h, nil
 		}
+		h.patchRemoteSession(msg.remoteName, msg.sessionID, func(s *session.RemoteSessionInfo) {
+			s.Status = string(session.StatusStopped)
+		})
 		h.setNotice("closed '%s' on %s%s", msg.title, msg.remoteName, h.remoteActionTook(msg.remoteName, "close", msg.sessionID))
 		return h, h.fetchRemoteSessions
 
@@ -3778,6 +3968,9 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		h.noteRemoteActionSettled(msg.remoteName)
 		if session.IsRemoteInterrupted(msg.err) {
 			return h, h.remoteOutcomeUnknown(msg.remoteName)
+		}
+		if session.IsRemoteTimedOut(msg.err) {
+			return h, h.remoteOutcomeSlow(msg.remoteName)
 		}
 		if msg.err != nil {
 			h.setError(fmt.Errorf("failed to %s '%s' on %s: %w", verb, msg.title, msg.remoteName, msg.err))
@@ -3802,12 +3995,35 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if session.IsRemoteInterrupted(msg.err) {
 			return h, h.remoteOutcomeUnknown(msg.remoteName)
 		}
+		if session.IsRemoteTimedOut(msg.err) {
+			// The kill and the respawn are one remote operation; a local
+			// deadline in the middle of it is not a failed restart.
+			return h, h.remoteOutcomeSlow(msg.remoteName)
+		}
 		if msg.err != nil {
 			h.setError(fmt.Errorf("failed to restart '%s' on %s: %w", msg.title, msg.remoteName, msg.err))
+			if msg.action != remoteRestartNormally {
+				return h, h.fetchRemoteSessions
+			}
 			return h, nil
 		}
-		h.patchRemoteSession(msg.remoteName, msg.sessionID, func(s *session.RemoteSessionInfo) { s.Status = string(session.StatusRunning) })
+		// Check the cursor when the receipt arrives. Moving away and back
+		// still opens the row. Capture it before the running status can
+		// remove it from a stopped-only view.
+		selected := h.captureSelectedItemIdentity()
+		open := (msg.action == remoteRestartAndOpen || msg.action == remoteRestartAndAttachSSH) &&
+			selected.remoteName == msg.remoteName && selected.remoteSessionID == msg.sessionID
+		h.patchRemoteSession(msg.remoteName, msg.sessionID, func(s *session.RemoteSessionInfo) {
+			s.Status = string(session.StatusRunning)
+			s.Archived = false
+		})
 		h.setNotice("restarted '%s' on %s%s", msg.title, msg.remoteName, h.remoteActionTook(msg.remoteName, "restart", msg.sessionID))
+		if open && h.SelectRemoteSession(msg.remoteName, msg.sessionID) {
+			if msg.action == remoteRestartAndAttachSSH {
+				return h, h.attachRemoteSession(msg.remoteName, msg.sessionID)
+			}
+			return h, h.openRemoteSessionRow(msg.remoteName, h.flatItems[h.cursor].RemoteSession)
+		}
 		return h, h.fetchRemoteSessions
 
 	case remoteSessionForkedMsg:
@@ -3863,7 +4079,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		h.pendingRemoteCreate = &pending
 		h.confirmDialog.ShowCreateRemoteDirectory(msg.remoteName, msg.opts.Path)
 		h.beginAttachReturnGrace(time.Now())
-		return h, tea.Batch(tea.EnableMouseCellMotion, RestoreLegacyKeyboardCmd(os.Stdout), tea.WindowSize())
+		return h, attachReturnTerminalCmds()
 
 	case remoteSessionCreatedMsg:
 		if msg.err != nil {
@@ -3884,14 +4100,11 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// create+attach. Mirror the statusUpdateMsg attach-return cleanup so
 		// detaching from a newly created remote session leaves the terminal in
 		// the same state as detaching from an existing one: re-enable mouse
-		// reporting, restore legacy keyboard mode, force a resize, and schedule
-		// the delayed repaint (see the statusUpdateMsg case for the rationale).
+		// reporting, force a resize, and schedule the delayed repaint (see the
+		// statusUpdateMsg case for the rationale).
 		h.beginAttachReturnGrace(time.Now())
-		return h, tea.Batch(
+		return h, attachReturnTerminalCmds(
 			h.fetchRemoteSessions,
-			tea.EnableMouseCellMotion,
-			RestoreLegacyKeyboardCmd(os.Stdout),
-			tea.WindowSize(),
 			tea.Tick(attachReturnRefreshDelay, func(time.Time) tea.Msg { return attachReturnRefreshMsg{} }),
 		)
 
@@ -3903,6 +4116,10 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		h.hookTrustDialog.Show(msg.id, msg.reply)
 		h.hookTrustDialog.SetSize(h.width, h.height)
+		return h, nil
+
+	case WebNoticeMsg:
+		h.setError(errors.New(msg.Text))
 		return h, nil
 
 	case MaintenanceCompleteMsg:
@@ -3976,7 +4193,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			}
 		}
 		h.remoteSessionsMu.Unlock()
-		h.rebuildFlatItems()
+		h.rebuildFlatItemsKeepingSelection()
 		h.setNotice("moved to '%s' on %s%s", msg.groupPath, msg.remoteName, h.remoteActionTook(msg.remoteName, "move", msg.sessionID))
 		return h, nil
 
@@ -4130,15 +4347,18 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 
 	case feedbackSentMsg:
 		// Route the result into the dialog so stepSent renders success or an explicit
-		// error line (v1.7.37, #679 TUI follow-up). Auto-dismiss still fires via timer.
+		// error line (v1.7.37, #679 TUI follow-up).
+		// OnSent returns the close timer: the dialog stays up until the
+		// result is shown.
 		if h.feedbackDialog != nil {
-			h.feedbackDialog.OnSent(msg)
+			return h, h.feedbackDialog.OnSent(msg)
 		}
 		return h, nil
 
 	case feedbackDismissMsg:
-		// Auto-dismiss timer fired after stepSent confirmation.
-		if h.feedbackDialog != nil && h.feedbackDialog.IsVisible() {
+		// Close timer fired: only one from the dialog's current opening
+		// may close it.
+		if h.feedbackDialog != nil && h.feedbackDialog.DismissGen(msg.gen) {
 			h.feedbackDialog.Hide()
 		}
 		return h, nil
@@ -4242,7 +4462,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			theme = "dark"
 		}
 		// Update COLORFGBG in our process environment so that all downstream
-		// code (ResolveTheme, ThemeColorFGBG, themeEnvExport, currentTmuxThemeStyle)
+		// code (ResolveTheme, ThemeColorFGBG, themeEnvExport, tmux window styles)
 		// sees the correct theme. Without this, the stale COLORFGBG inherited
 		// from the parent terminal at launch time takes precedence over the OS
 		// dark mode change, causing sessions to stay in the wrong color scheme.
@@ -4252,6 +4472,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			os.Setenv("COLORFGBG", "0;15")
 		}
 		InitTheme(theme)
+		h.restylePlaceholders()
 		h.propagateThemeToSessions()
 		// IMPORTANT: Re-issue listener to keep watching for theme changes.
 		// Without this, the watcher silently disconnects.
@@ -4260,16 +4481,29 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 	case storageChangedMsg:
 		uiLog.Debug("reload_storage_changed", slog.String("profile", h.profile), slog.Int("instances", len(h.instances)))
 
+		// In-flight load gate (issue #3420): coalesce repeated invalidations
+		// arriving while a watcher-driven full load is already in flight into
+		// at most one trailing load after the active load completes.
+		if h.storageReloadInFlight {
+			h.storageReloadDirty = true
+			return h, listenForReloads(h.storageWatcher)
+		}
+
+		// Observation-only fast path (issue #3420): when StorageWatcher saw
+		// only runtime observation changes (status, last_accessed,
+		// tool_data.last_activity_at, tool_data.hook_lag), apply them in place
+		// on the existing Instances without reconstructing the registry or
+		// resetting transient probe throttles.
+		if h.storageWatcher != nil {
+			fullReload, obs, obsAcks, obsVer, obsEpoch := h.storageWatcher.peekPending()
+			if !fullReload && obs != nil && h.applyObservedSnapshotInPlace(obs, obsAcks) {
+				h.storageWatcher.acknowledgeObservation(obs, obsVer, obsEpoch)
+				return h, listenForReloads(h.storageWatcher)
+			}
+		}
+
 		// Show reload indicator and increment version to invalidate in-flight background saves
-		h.reloadMu.Lock()
-		h.isReloading = true
-		h.reloadVersion++
-		h.reloadMu.Unlock()
-
-		// Preserve UI state before reload
-		state := h.preserveState()
-
-		cmd := h.sessionLoadCmd(&state, false)
+		cmd := h.startWatcherReload()
 
 		// Continue listening for next change
 		return h, tea.Batch(cmd, listenForReloads(h.storageWatcher))
@@ -4343,8 +4577,9 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		if reloading {
 			// syncCmd still has to run: the inline refresh it replaced happened
 			// before this early return, so dropping it here would leave the row we
-			// just detached from unreconciled.
-			return h, tea.Batch(tea.EnableMouseCellMotion, syncCmd)
+			// just detached from unreconciled. The terminal cleanup has to run
+			// too: this is still a return from an attach.
+			return h, attachReturnTerminalCmds(syncCmd)
 		}
 
 		h.followAttachReturnCwd(msg)
@@ -4355,19 +4590,15 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// We'll let the next tickMsg handle background save if needed.
 
 		// Re-enable mouse mode after returning from tea.Exec (tmux detach-client
-		// resets mouse reporting), restore legacy keyboard reporting (tmux's
-		// extended-keys setting leaves Kitty/modifyOtherKeys on the outer terminal;
-		// see RestoreLegacyKeyboardCmd for the full rationale), force-poll
-		// terminal dimensions (#936: SIGWINCH propagation through nested SSH is
+		// resets mouse reporting), force-poll terminal dimensions (#936: SIGWINCH propagation through nested SSH is
 		// late or lost — a host-terminal Cmd++ zoom during attach would otherwise
 		// land us back in the menu with stale pre-zoom column counts, making the
 		// input line render above the real viewport bottom and run off the
 		// right edge), and schedule a delayed repaint for any pane-title/content
 		// cache changes that settle just after tmux restores the outer client.
-		return h, tea.Batch(
-			tea.EnableMouseCellMotion,
-			RestoreLegacyKeyboardCmd(os.Stdout),
-			tea.WindowSize(),
+		// Legacy keyboard reporting was already restored in the exec callback
+		// (restoreKeyboardAfterExec).
+		return h, attachReturnTerminalCmds(
 			syncCmd,
 			tea.Tick(attachReturnRefreshDelay, func(time.Time) tea.Msg { return attachReturnRefreshMsg{} }),
 		)
@@ -4380,6 +4611,9 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		h.isAttaching.Store(false)
 		h.beginAttachReturnGrace(time.Now())
 		syncCmd := h.attachReturnSyncCmd(msg.fromSessionID)
+		if restartCmd := h.restartOnDetach(); restartCmd != nil {
+			return h, attachReturnTerminalCmds(syncCmd, restartCmd)
+		}
 		selectedBefore := h.captureSelectedItemIdentity()
 		h.rebuildFlatItemsPreservingSelection(selectedBefore)
 		h.followAttachReturnCwd(statusUpdateMsg{
@@ -4395,10 +4629,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		// an O(fleet) tmux stall, and the stale value is a secondary hint, never a
 		// status.
 		h.openSessionSwitcher(msg.fromSessionID, true)
-		return h, tea.Batch(
-			tea.EnableMouseCellMotion,
-			RestoreLegacyKeyboardCmd(os.Stdout),
-			tea.WindowSize(),
+		return h, attachReturnTerminalCmds(
 			syncCmd,
 			tea.Tick(attachReturnRefreshDelay, func(time.Time) tea.Msg { return attachReturnRefreshMsg{} }),
 		)
@@ -4411,6 +4642,9 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 		h.isAttaching.Store(false)
 		h.beginAttachReturnGrace(time.Now())
 		syncCmd := h.attachReturnSyncCmd(msg.fromSessionID)
+		if restartCmd := h.restartOnDetach(); restartCmd != nil {
+			return h, attachReturnTerminalCmds(syncCmd, restartCmd)
+		}
 		selectedBefore := h.captureSelectedItemIdentity()
 		h.rebuildFlatItemsPreservingSelection(selectedBefore)
 		h.followAttachReturnCwd(statusUpdateMsg{
@@ -4418,13 +4652,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			attachedWorkDir:   msg.attachedWorkDir,
 		})
 		captureCmd := h.openScrollbackPager(msg.fromSessionID)
-		return h, tea.Batch(
-			tea.EnableMouseCellMotion,
-			RestoreLegacyKeyboardCmd(os.Stdout),
-			tea.WindowSize(),
-			syncCmd,
-			captureCmd,
-		)
+		return h, attachReturnTerminalCmds(syncCmd, captureCmd)
 
 	case contextReportMsg:
 		// Cache first, then install: a result that arrives after the user closed
@@ -4755,7 +4983,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			h.groupTree.RemoveSession(inst)
 		}
 		h.rebuildFlatItems()
-		h.search.SetItems(h.instances)
+		h.refreshSearchItems()
 
 		// Delete from database and save
 		cleanup, err := h.storage.DeleteInstanceDeferredCleanup(msg.sessionID)
@@ -4896,9 +5124,19 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			now = time.Now()
 		}
 		filterExpired := h.timeFilter != session.TimeFilterAll && !h.nextTimeFilterExpiry.IsZero() && !now.Before(h.nextTimeFilterExpiry)
-		if h.groupViewMode != session.GroupViewNormal || filterExpired {
+		// Even a normal view with no remote polls must eventually reflect
+		// changes in waiting status. Unrelated rebuilds must not keep pushing
+		// the deadline forward.
+		h.applySortModeOverride()
+		mode := session.CurrentGroupSortMode()
+		liveSort := mode == session.GroupSortAttention || mode == session.GroupSortActionable
+		sortDue := liveSort && !now.Before(h.nextSortRefresh)
+		if h.groupViewMode != session.GroupViewNormal || filterExpired || sortDue {
 			selectedBefore := h.captureSelectedItemIdentity()
 			h.rebuildFlatItemsPreservingSelectionAt(selectedBefore, now)
+			if sortDue {
+				h.nextSortRefresh = time.Now().Add(session.SortRefreshInterval)
+			}
 		}
 
 		// Auto-dismiss errors after 5 seconds
@@ -5208,6 +5446,9 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 			h.todosPanel, cmd = h.todosPanel.Update(msg)
 			return h, cmd
 		}
+		if h.remoteChatView.IsVisible() {
+			return h.handleRemoteChatKey(msg)
+		}
 		if h.agentsPanel.IsVisible() {
 			var cmd tea.Cmd
 			h.agentsPanel, cmd = h.agentsPanel.Update(msg)
@@ -5271,6 +5512,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 				h.showSessionTimestamps = config.Display.ShowSessionTimestamps
 				h.showPaneTitles = config.Display.ShowPaneTitles
 				h.hiddenToolBadge = hiddenToolBadgeFor(config)
+				h.searchRemoteSessions = config.UI.GetSearchRemoteSessions()
 				h.setAccountSlotsConfigured(len(session.ConfiguredAccountNames(config)) > 0)
 				h.applySavedLayoutSettings(config.UI)
 				h.rebuildFlatItemsPreservingSelection(h.captureSelectedItemIdentity())
@@ -5279,6 +5521,7 @@ func (h *Home) updateInner(msg tea.Msg) (tea.Model, tea.Cmd) {
 				h.stopThemeWatcher()
 				resolvedTheme := session.ResolveTheme()
 				InitTheme(resolvedTheme)
+				h.restylePlaceholders()
 				h.propagateThemeToSessions()
 				var themeCmd tea.Cmd
 				if config.Theme == "system" {
@@ -5512,6 +5755,16 @@ func (h *Home) handleMouse(msg tea.MouseMsg) (tea.Model, tea.Cmd) {
 			return h, nil
 		}
 
+		// Left-click inside the preview pane attaches to the currently selected
+		// session (same attach action as Enter on a session/window/remote row),
+		// leaving the cursor and keyboard path unchanged. Blocked while a
+		// session-reference pick is active (where Enter drops the reference).
+		if !h.embeddedMode && !h.insertMode && !h.sessionRefPicking() && h.isInPreviewPane(msg.X, msg.Y) {
+			h.lastUserInputTime = time.Now()
+			h.lastClickIndex = -1
+			return h, h.attachSelectedItem()
+		}
+
 		// Check if click is in the session list panel
 		if h.getLayoutMode() == LayoutModeDual {
 			leftWidth := h.sessionsPaneWidth()
@@ -5674,6 +5927,10 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// Dismiss the >5-releases-behind update nudge for this session.
 		if h.shouldRenderUpdateNudge() {
 			h.handleUpdateNudgeDismiss(msg)
+			return h, nil
+		}
+		// Hide the web link / --no-auth footer row (OLD-W-1).
+		if h.dismissWebAccessNotice() {
 			return h, nil
 		}
 		// Dismiss maintenance banner if visible
@@ -5887,6 +6144,10 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				if h.showRemoteQueueNotice(item.RemoteName, item.RemoteSession) {
 					return h, nil
 				}
+				// The new window would only show ssh's dial timeout.
+				if cmd, refused := h.refuseOfflineAttach(item.RemoteName); refused {
+					return h, cmd
+				}
 				if req, ok := buildRemoteAttachRequest(item.RemoteName, item.RemoteSession.ID, openAs); ok {
 					// The window runs this machine's `agent-deck remote
 					// attach`, not a raw ssh line, so Ctrl+V image paste
@@ -5913,35 +6174,7 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	case "enter":
 		if h.cursor < len(h.flatItems) {
 			item := h.flatItems[h.cursor]
-			if item.Type == session.ItemTypeRemoteSession && item.RemoteSession != nil {
-				// Shared with `session focus --remote --attach` (#2704).
-				return h, h.openRemoteSessionRow(item.RemoteName, item.RemoteSession)
-			}
-			if !h.embeddedLayout && (item.Type == session.ItemTypeSession || item.Type == session.ItemTypeWindow || item.Type == session.ItemTypeRemoteSession) {
-				return h, h.attachSelectedLegacy()
-			}
-			if item.Type == session.ItemTypeSession && item.Session != nil {
-				if h.sessionExistsForUI(item.Session) {
-					// Pane dead (process exited) — restart instead of attaching to dead pane.
-					tmuxSess := item.Session.GetTmuxSession()
-					if tmuxSess != nil && tmuxSess.IsPaneDead() {
-						if !h.hasActiveAnimation(item.Session.ID) {
-							h.resumingSessions[item.Session.ID] = time.Now()
-							return h, h.restartSession(item.Session)
-						}
-						return h, nil
-					}
-					if h.enterEmbeddedMode() {
-						return h, h.startEmbeddedModeCmd()
-					}
-					return h, nil
-				}
-				// Session exited (tmux session gone) — auto-restart it.
-				if !h.hasActiveAnimation(item.Session.ID) {
-					h.resumingSessions[item.Session.ID] = time.Now()
-					return h, h.restartSession(item.Session)
-				}
-			} else if item.Type == session.ItemTypeGroup {
+			if item.Type == session.ItemTypeGroup {
 				// Toggle group on enter
 				groupPath := item.Path
 				h.groupTree.ToggleGroup(groupPath)
@@ -5954,16 +6187,15 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				}
 				h.saveGroupState()
 				h.noteGroupToggled(groupPath)
-			} else if item.Type == session.ItemTypeRemoteGroup {
+				return h, nil
+			}
+			if item.Type == session.ItemTypeRemoteGroup {
 				// Enter on a remote header folds it, mirroring local groups.
 				// There is nothing to attach to on a header row.
 				h.toggleRemoteGroup(item.RemoteName, item.Path)
-			} else if item.Type == session.ItemTypeWindow {
-				parentInst := h.getInstanceByID(item.WindowSessionID)
-				if parentInst != nil && h.sessionExistsForUI(parentInst) && h.enterEmbeddedMode() {
-					return h, h.startEmbeddedModeCmd()
-				}
+				return h, nil
 			}
+			return h, h.attachSelectedItem()
 		}
 		return h, nil
 
@@ -6025,6 +6257,11 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// Move item up
 		if h.cursor < len(h.flatItems) {
 			item := h.flatItems[h.cursor]
+			// A sorted list has no manual order to move within: reordering a
+			// session row would silently rewrite the hidden Order/overlay.
+			if (item.Type == session.ItemTypeSession || item.Type == session.ItemTypeRemoteSession) && h.sortModeBlocksReorder() {
+				return h, nil
+			}
 			switch item.Type {
 			case session.ItemTypeRemoteSession, session.ItemTypeRemoteGroup:
 				// #1875: remote rows are not Instances in groupTree, so they
@@ -6064,6 +6301,9 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// Move item down
 		if h.cursor < len(h.flatItems) {
 			item := h.flatItems[h.cursor]
+			if (item.Type == session.ItemTypeSession || item.Type == session.ItemTypeRemoteSession) && h.sortModeBlocksReorder() {
+				return h, nil
+			}
 			switch item.Type {
 			case session.ItemTypeRemoteSession, session.ItemTypeRemoteGroup:
 				// #1875 — see the shift+up twin above.
@@ -6119,6 +6359,12 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		if h.cursor < len(h.flatItems) {
 			item := h.flatItems[h.cursor]
 			if item.Type == session.ItemTypeSession && item.Session != nil {
+				// Demote picks the row drawn above this one; while a sort mode
+				// owns the order, that row is not the stored predecessor, so
+				// refuse rather than parent the session to the wrong row.
+				if h.sortModeBlocksReorder() {
+					return h, nil
+				}
 				sessionID := item.Session.ID
 				h.groupTree.DemoteSession(item.Session)
 				h.rebuildFlatItems()
@@ -6185,7 +6431,7 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		return h, nil
 
 	case "m":
-		// MCP Manager — Claude, Gemini, and Cursor Agent CLI
+		// MCP Manager — Claude, Codex, Gemini, Cursor Agent CLI, and OpenCode
 		if h.cursor < len(h.flatItems) {
 			item := h.flatItems[h.cursor]
 			if item.Type == session.ItemTypeSession && item.Session != nil {
@@ -6196,6 +6442,11 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				h.mcpDialog.SetSize(h.width, h.height)
 				if err := h.mcpDialog.Show(item.Session.ProjectPath, item.Session.ID, item.Session.Tool); err != nil {
 					h.setError(err)
+				} else if session.CanonicalToolName(item.Session.Tool) == "opencode" {
+					// The session's writers keep OpenCode v2's native
+					// mcp.servers format, which the tool-level writers
+					// cannot detect on their own (#3457).
+					h.mcpDialog.SetWriters(item.Session.WriteLocalMCPConfig, item.Session.WriteGlobalMCPConfig)
 				}
 			} else {
 				h.explainKeyNeedsSession("MCP manager")
@@ -6473,8 +6724,8 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		// The quick local title filter; Tab from it reaches Recall, and G
 		// opens Recall directly.
 		h.search.SetScopedGroup("")
-		h.search.SetItems(h.instances)
 		h.search.Show()
+		h.refreshSearchItems()
 		return h, nil
 
 	case "?":
@@ -6539,6 +6790,16 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		h.todosPanel.SetSize(h.width, h.height)
 		h.todosPanel.SetCloseKey(h.actionKey(hotkeyTodos))
 		return h, h.todosPanel.Show()
+
+	case defaultHotkeyBindings[hotkeyRemoteChat]:
+		// Chat mode (#3404) on a remote session row; Enter stays Terminal.
+		if h.cursor < len(h.flatItems) {
+			if item := h.flatItems[h.cursor]; item.Type == session.ItemTypeRemoteSession && item.RemoteSession != nil {
+				return h, h.openRemoteChat(item.RemoteName, item.RemoteSession)
+			}
+		}
+		h.setNotice("Chat mode is for remote sessions: select one under remotes/")
+		return h, nil
 
 	case defaultHotkeyBindings[hotkeySessionRef]:
 		// Pick the selected session as a reference source (ASK-111); the
@@ -6908,6 +7169,30 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 		h.saveUIState()
 		return h, h.fetchSelectedPreview()
 
+	case defaultHotkeyBindings[hotkeySortOrder]:
+		// Cycle the list's sort mode: manual → longest waiting → newest started
+		// → name → status → manual. The mode is a view preference (ui_state),
+		// so it applies at once to local groups and to every remote's rows
+		// without a reload. Preserve the cursor's row identity across the
+		// reorder, same as the 't' and '*' cycles above.
+		selectedBefore := h.captureSelectedItemIdentity()
+		h.applySortModeOverride()
+		mode := session.NextGroupSortMode(session.CurrentGroupSortMode())
+		// Returning to the configured mode also resumes following future
+		// config edits. Loading the config may reset the shared sort cache.
+		h.sortModeOverride = mode
+		if cfg, err := session.LoadUserConfig(); err == nil && cfg != nil && mode == cfg.GetGroupSort() {
+			h.sortModeOverride = ""
+		}
+		session.SetGroupSortMode(mode)
+		h.nextSortRefresh = time.Time{}
+		h.rebuildFlatItemsPreservingSelection(selectedBefore)
+		h.skipDivider(1)
+		h.syncViewport()
+		h.saveUIState()
+		h.setNotice("Sort: %s", session.GroupSortModeLabel(mode))
+		return h, h.fetchSelectedPreview()
+
 	case "*":
 		// Cycle time-range filter: all → today → 3 days → 7 days → 30 days → all.
 		// Preserve the cursor's row identity across the rebuild, same as the
@@ -7040,14 +7325,7 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 				}
 				h.setError(fmt.Errorf("restart: '%s' is still running; restart applies once it has stopped or failed", item.Session.Title))
 			} else if item.Type == session.ItemTypeRemoteSession && item.RemoteSession != nil {
-				restartID := remoteRestartAnimationID(item.RemoteName, item.RemoteSession.ID)
-				if _, restarting := h.remoteRestarting[restartID]; restarting {
-					h.setError(fmt.Errorf("remote session is restarting, please wait..."))
-					return h, nil
-				}
-				h.remoteRestarting[restartID] = struct{}{}
-				h.resumingSessions[restartID] = time.Now()
-				return h, h.restartRemoteSession(item.RemoteName, item.RemoteSession.ID, item.RemoteSession.Title)
+				return h, h.restartRemoteSession(item.RemoteName, item.RemoteSession.ID, item.RemoteSession.Title, remoteRestartNormally)
 			} else {
 				h.explainKeyNeedsSession("restart")
 			}
@@ -7068,6 +7346,15 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 					return h, h.restartSessionFresh(item.Session)
 				}
 				h.setError(fmt.Errorf("restart fresh: '%s' has no saved %s conversation to drop", item.Session.Title, item.Session.Tool))
+			} else if item.Type == session.ItemTypeRemoteSession && item.RemoteSession != nil {
+				if remoteSessionIsStopped(item.RemoteSession) {
+					if !remoteSessionCanRestartFresh(item.RemoteSession) && remoteSessionFreshDecisionKnown(item.RemoteSession) {
+						h.setError(fmt.Errorf("restart fresh: '%s' has no saved %s conversation to drop", item.RemoteSession.Title, item.RemoteSession.Tool))
+						return h, nil
+					}
+					return h, h.restartRemoteSession(item.RemoteName, item.RemoteSession.ID, item.RemoteSession.Title, remoteRestartFresh)
+				}
+				h.setError(fmt.Errorf("restart fresh: '%s' must be stopped", item.RemoteSession.Title))
 			} else {
 				h.explainKeyNeedsSession("restart fresh")
 			}
@@ -7371,7 +7658,7 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 			return h, nil
 		}
 		h.showCostDashboard = true
-		h.costDashboard = newCostDashboard(h.costStore, h.width, h.height)
+		h.costDashboard = newCostDashboardPriced(h.costStore, h.costPricer, h.width, h.height)
 		return h, nil
 
 	case FilterKeyError, "shift+7":
@@ -7387,6 +7674,55 @@ func (h *Home) handleMainKey(msg tea.KeyMsg) (tea.Model, tea.Cmd) {
 	}
 
 	return h, nil
+}
+
+// attachSelectedItem attaches to (or focuses in embedded mode) the currently
+// selected session, window, or remote session row. Non-attachable rows
+// (groups, remote groups, dividers) are a no-op and return nil.
+func (h *Home) attachSelectedItem() tea.Cmd {
+	if h.cursor < 0 || h.cursor >= len(h.flatItems) {
+		return nil
+	}
+	item := h.flatItems[h.cursor]
+	if item.Type == session.ItemTypeRemoteSession && item.RemoteSession != nil {
+		// Shared with `session focus --remote --attach` (#2704).
+		return h.openRemoteSessionRow(item.RemoteName, item.RemoteSession)
+	}
+	if !h.embeddedLayout && (item.Type == session.ItemTypeSession || item.Type == session.ItemTypeWindow || item.Type == session.ItemTypeRemoteSession) {
+		return h.attachSelectedLegacy()
+	}
+	switch item.Type {
+	case session.ItemTypeSession:
+		if item.Session == nil {
+			return nil
+		}
+		if h.sessionExistsForUI(item.Session) {
+			// Pane dead (process exited) — restart instead of attaching to dead pane.
+			tmuxSess := item.Session.GetTmuxSession()
+			if tmuxSess != nil && tmuxSess.IsPaneDead() {
+				if !h.hasActiveAnimation(item.Session.ID) {
+					h.resumingSessions[item.Session.ID] = time.Now()
+					return h.restartSession(item.Session)
+				}
+				return nil
+			}
+			if h.enterEmbeddedMode() {
+				return h.startEmbeddedModeCmd()
+			}
+			return nil
+		}
+		// Session exited (tmux session gone) — auto-restart it.
+		if !h.hasActiveAnimation(item.Session.ID) {
+			h.resumingSessions[item.Session.ID] = time.Now()
+			return h.restartSession(item.Session)
+		}
+	case session.ItemTypeWindow:
+		parentInst := h.getInstanceByID(item.WindowSessionID)
+		if parentInst != nil && h.sessionExistsForUI(parentInst) && h.enterEmbeddedMode() {
+			return h.startEmbeddedModeCmd()
+		}
+	}
+	return nil
 }
 
 func (h *Home) attachSelectedLegacy() tea.Cmd {
@@ -7428,18 +7764,19 @@ func (h *Home) attachSelectedLegacy() tea.Cmd {
 		tmuxSess.EnsureConfigured()
 		parentInst.SyncSessionIDsToTmux()
 		parentInst.MarkAccessed()
-		if parentInst.GetStatusThreadSafe() == session.StatusWaiting {
-			parentInst.AcknowledgeVisit()
-			if db := statedb.GetGlobal(); db != nil {
-				_ = db.SetAcknowledged(parentInst.ID, true)
-			}
-		}
+		acknowledgeWaitingVisit(parentInst)
 		h.isAttaching.Store(true)
+		opts, stopPasteHint := h.windowAttachOptions(tmuxSess, parentInst.Tool)
 		return execHoldingInput(attachWindowCmd{
 			session:     tmuxSess,
 			windowIndex: item.WindowIndex,
-			detachByte:  h.detachByte(),
-			onExit:      func() { h.isAttaching.Store(false) },
+			detachByte:  opts.DetachByte,
+			opts:        opts,
+			hasOpts:     true,
+			onExit: func() {
+				stopPasteHint()
+				h.isAttaching.Store(false)
+			},
 		}, func(err error) tea.Msg {
 			h.isAttaching.Store(false)
 			parentInst.MarkAccessed()
@@ -7447,6 +7784,9 @@ func (h *Home) attachSelectedLegacy() tea.Cmd {
 		})
 	case session.ItemTypeRemoteSession:
 		if item.RemoteSession != nil && !h.showRemoteQueueNotice(item.RemoteName, item.RemoteSession) {
+			if remoteSessionIsStopped(item.RemoteSession) {
+				return h.restartRemoteSession(item.RemoteName, item.RemoteSession.ID, item.RemoteSession.Title, remoteRestartAndAttachSSH)
+			}
 			return h.attachRemoteSession(item.RemoteName, item.RemoteSession.ID)
 		}
 	}
@@ -7484,6 +7824,9 @@ func (h *Home) performFinalShutdown(shutdownPool bool) tea.Cmd {
 	// Deletes still on the undo stack can no longer be undone once the TUI
 	// exits: take them here, on the Update goroutine, and sweep them below.
 	finalDeletes := undoEntryIDs(h.takeUndoStack())
+	// The open Chat view's unsaved composer text, read here on the Update
+	// goroutine and written below.
+	saveChatDraft := h.remoteChatShutdownDraft()
 	return func() tea.Msg {
 		if len(finalDeletes) > 0 {
 			runBounded(5*time.Second, func() { finalizeRemovedSessions(h.storage, "delete", finalDeletes) })
@@ -7577,6 +7920,12 @@ func (h *Home) performFinalShutdown(shutdownPool bool) tea.Cmd {
 		// The remote snapshot is written on a 30 s debounce; quit writes
 		// whatever is pending so the next start renders the fleet as last seen.
 		h.flushRemoteSessionsCache(true)
+		// Chat mode (#3404): keep the draft, then stop and join every chat
+		// engine before the remote channels they read through close.
+		if saveChatDraft != nil {
+			saveChatDraft()
+		}
+		h.closeRemoteChats()
 		// End every remote agent now rather than leaving it to sshd's
 		// keepalive: no ssh child outlives the TUI.
 		session.CloseRemoteChannels()
@@ -7987,12 +8336,9 @@ func (h *Home) attachSession(inst *session.Instance) tea.Cmd {
 	// - GREEN (running) sessions stay green when attached/detached
 	// - YELLOW (waiting) sessions turn gray when user looks at them
 	// - Detach just lets polling take over naturally
-	if inst.GetStatusThreadSafe() == session.StatusWaiting {
-		inst.AcknowledgeVisit()
-		// Persist ack to SQLite so other instances see it
-		if db := statedb.GetGlobal(); db != nil {
-			_ = db.SetAcknowledged(inst.ID, true)
-		}
+	// acknowledgeWaitingVisit persists the ack to SQLite so other instances
+	// see it; the web visit (#3472) goes through the same helper.
+	if acknowledgeWaitingVisit(inst) {
 		statusLog.Debug("acknowledged_on_attach", slog.String("title", inst.Title))
 	}
 
@@ -8006,17 +8352,20 @@ func (h *Home) attachSession(inst *session.Instance) tea.Cmd {
 		opts.TimingStart, opts.DetachedAt = attachStart, &detachedAt
 	}
 	// #2704: record the client this attach runs in, so `session focus
-	// --remote --attach` can detach exactly it to bring the TUI back. Both
-	// callbacks run inside attachCmd.Run, on one goroutine.
-	clientPID := 0
+	// --remote --attach` can detach exactly it to bring the TUI back, and so
+	// the SSH paste hint captures whichever session this client switched to.
+	var clientPID atomic.Int64
 	opts.OnClientStarted = func(pid int) {
-		clientPID = pid
+		clientPID.Store(int64(pid))
 		if db := statedb.GetGlobal(); db != nil {
 			_ = session.WriteTUIAttach(db, session.TUIAttach{Socket: tmuxSess.SocketName, ClientPID: pid})
 		}
 	}
-	opts = withSSHPasteHint(opts, inst.Tool,
-		func() string { pane, _ := tmuxSess.CapturePane(); return pane },
+	opts, stopPasteHint := withSSHPasteHint(opts, inst.Tool,
+		func() string {
+			pane, _ := tmuxSess.CaptureClientPane(context.Background(), int(clientPID.Load()))
+			return pane
+		},
 		func(msg string) { tmux.ShowAttachNotice(msg) })
 	return execHoldingInput(attachCmd{
 		session: tmuxSess,
@@ -8031,8 +8380,11 @@ func (h *Home) attachSession(inst *session.Instance) tea.Cmd {
 		// between — the event loop is parked inside Program.exec for the whole
 		// attach.
 		onExit: func() {
-			if db := statedb.GetGlobal(); db != nil && clientPID != 0 {
-				_ = session.ClearTUIAttach(db, clientPID)
+			stopPasteHint()
+			if pid := int(clientPID.Load()); pid != 0 {
+				if db := statedb.GetGlobal(); db != nil {
+					_ = session.ClearTUIAttach(db, pid)
+				}
 			}
 			h.isAttaching.Store(false)
 		},
@@ -8295,6 +8647,11 @@ func (r remoteCreateAndAttachCmd) SetStderr(writer io.Writer) {}
 // new-session dialog's choices (#1353), then auto-attaches to it. Zero values
 // fall back to remote defaults (shell, auto-generated name, remote CWD).
 func (h *Home) createRemoteSessionWithOptions(remoteName string, opts session.RemoteAddOptions) tea.Cmd {
+	// Creating also attaches; an offline host would suspend the TUI for
+	// the dial timeout first.
+	if cmd, refused := h.refuseOfflineAttach(remoteName); refused {
+		return cmd
+	}
 	defer holdInputForExec()() // keys typed meanwhile belong to the remote pane
 	config, err := session.LoadUserConfig()
 	if err != nil || config == nil || config.Remotes == nil {
@@ -8379,7 +8736,8 @@ func remoteCreateOutcomeMsg(remoteName string, opts session.RemoteAddOptions, cr
 			}
 		}
 		// Routed as the remote message so the terminal cleanup after
-		// tea.Exec (mouse, keyboard mode, resize) runs on failure too.
+		// tea.Exec (mouse, resize) runs on failure too; the keyboard mode is
+		// restored in the exec callback (restoreKeyboardAfterExec).
 		return remoteSessionCreatedMsg{err: fmt.Errorf("on %s: %w", remoteName, err)}
 	}
 	if createdID == "" {
@@ -8391,11 +8749,30 @@ func remoteCreateOutcomeMsg(remoteName string, opts session.RemoteAddOptions, cr
 	}}
 }
 
+// windowAttachOptions builds the AttachOptions for attaching to a specific
+// tmux window, wiring the SSH paste hint and client-pid pane capture so window
+// attaches match attachSession.
+func (h *Home) windowAttachOptions(tmuxSess *tmux.Session, tool string) (tmux.AttachOptions, func()) {
+	opts := tmux.AttachOptions{DetachByte: h.detachByte()}
+	var clientPID atomic.Int64
+	opts.OnClientStarted = func(pid int) {
+		clientPID.Store(int64(pid))
+	}
+	return withSSHPasteHint(opts, tool,
+		func() string {
+			pane, _ := tmuxSess.CaptureClientPane(context.Background(), int(clientPID.Load()))
+			return pane
+		},
+		func(msg string) { tmux.ShowAttachNotice(msg) })
+}
+
 // attachWindowCmd implements tea.ExecCommand for attaching to a specific tmux window
 type attachWindowCmd struct {
 	session     *tmux.Session
 	windowIndex int
 	detachByte  byte
+	opts        tmux.AttachOptions
+	hasOpts     bool
 	// onExit: same contract as attachCmd.onExit (#1753).
 	onExit func()
 }
@@ -8405,6 +8782,10 @@ func (a attachWindowCmd) Run() error {
 		defer a.onExit()
 	}
 	ctx := context.Background()
+	if a.hasOpts {
+		_, err := a.session.AttachWindowWithOptions(ctx, a.windowIndex, a.opts)
+		return err
+	}
 	return a.session.AttachWindow(ctx, a.windowIndex, a.detachByte)
 }
 
@@ -8418,6 +8799,11 @@ func (h *Home) attachRemoteSession(remoteName, sessionID string) tea.Cmd {
 }
 
 func (h *Home) attachRemoteSessionWithShell(remoteName, sessionID, shellMode string) tea.Cmd {
+	// An offline host answers at once: no ssh is handed the terminal to
+	// print its dial timeout over the screen.
+	if cmd, refused := h.refuseOfflineAttach(remoteName); refused {
+		return cmd
+	}
 	defer holdInputForExec()() // keys typed meanwhile belong to the remote pane
 	runner, err := remoteRunnerFor(remoteName)
 	if err != nil {
@@ -8427,15 +8813,22 @@ func (h *Home) attachRemoteSessionWithShell(remoteName, sessionID, shellMode str
 		}
 	}
 	h.isAttaching.Store(true)
+	// Chat messages to this session wait while it is attached here, so
+	// none is typed into the pane under the user's hands (#3404).
+	h.pauseRemoteChatForAttach(remoteName, sessionID)
 	return execHoldingInput(remoteAttachCmd{
 		runner:    runner,
 		sessionID: sessionID,
 		shellMode: shellMode,
 		// Clear the flag inside Run() (#1753) — see attachCmd.onExit. The
 		// callback clear below is only the belt for the never-ran path.
-		onExit: func() { h.isAttaching.Store(false) },
+		onExit: func() {
+			h.isAttaching.Store(false)
+			h.endRemoteChatAttachPause()
+		},
 	}, func(err error) tea.Msg {
 		h.isAttaching.Store(false)
+		h.endRemoteChatAttachPause()
 		if err != nil {
 			// An unreachable host or a session the remote refuses to attach
 			// used to flash the screen and say nothing.
@@ -8656,7 +9049,7 @@ func (h *Home) renderSessionItem(
 	titleStyle := rowTitleStyle(instStatus)
 
 	// Issue #391: per-session color tint. When the user has set
-	// Instance.Color (validated CLI-side in isValidSessionColor), override
+	// Instance.Color (validated CLI-side by session.IsValidSessionColor), override
 	// the title foreground with that color. Bold/underline from the
 	// status-based style above is preserved — only the hue changes, so
 	// colorblind accessibility via weight still works. Empty Color is the
@@ -8779,7 +9172,7 @@ func (h *Home) renderSessionItem(
 	if inst.IsSSH() {
 		host := inst.SSHHost
 		host = truncateDisplay(host, 20, "...")
-		sshStyle := lipgloss.NewStyle().Foreground(lipgloss.Color("3")) // yellow
+		sshStyle := lipgloss.NewStyle().Foreground(ColorYellow)
 		if selected {
 			sshStyle = SessionStatusSelStyle
 		}

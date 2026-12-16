@@ -20,17 +20,19 @@ func (i *Instance) clearOpenCodeSessionBinding() {
 // the clear was intentional, and otherwise leaves the id keys out so a writer
 // that never saw the binding cannot wipe it.
 func writeOpenCodeSessionClearToToolData(td json.RawMessage, intentional bool) json.RawMessage {
-	m := map[string]json.RawMessage{}
-	if len(td) > 0 {
-		_ = json.Unmarshal(td, &m)
-	}
-	if intentional {
-		m["opencode_session_id"] = json.RawMessage(`""`)
-		m["opencode_detected_at"] = json.RawMessage(`0`)
-	} else {
-		delete(m, "opencode_session_id")
-		delete(m, "opencode_detected_at")
-	}
-	out, _ := json.Marshal(m)
-	return out
+
+	return editToolData(td, func(m toolDataFields) bool {
+		if intentional {
+			applyOpenCodeSessionClear(m)
+		} else {
+			delete(m, "opencode_session_id")
+			delete(m, "opencode_detected_at")
+		}
+		return true
+	})
+}
+
+func applyOpenCodeSessionClear(m toolDataFields) {
+	m["opencode_session_id"] = json.RawMessage(`""`)
+	m["opencode_detected_at"] = json.RawMessage(`0`)
 }

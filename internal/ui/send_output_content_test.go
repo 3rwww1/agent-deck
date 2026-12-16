@@ -135,6 +135,38 @@ func TestGetSessionContentWithLive_NoOpForNonClaudeTool(t *testing.T) {
 	}
 }
 
+// Issue #3520, sibling call site: the TUI's copy / send-output read must not
+// fall back to another known session's transcript while the source session
+// has its id but no transcript on disk yet.
+func TestGetSessionContentWithLive_Issue3520_NeverReturnsPeerTranscript(t *testing.T) {
+	tempProject := t.TempDir()
+	const parentID = "pppppppp-pppp-pppp-pppp-pppppppppppp"
+	const childID = "5b77ccda-6fb2-413f-846d-e8532440b638"
+	cleanup := setupClaudeConfigWithTwoJSONLs(t, tempProject,
+		parentID, "PARENT-REPLY-MARKER",
+		"unused-uuid", "UNUSED")
+	defer cleanup()
+
+	parent := session.NewInstance("parent", tempProject)
+	parent.Tool = "claude"
+	parent.ClaudeSessionID = parentID
+	other := session.NewInstance("other", tempProject)
+	other.Tool = "claude"
+	other.ClaudeSessionID = "unused-uuid"
+	child := session.NewInstance("child", tempProject)
+	child.Tool = "claude"
+	child.ClaudeSessionID = childID // no transcript on disk yet
+	child.LastStartedAt = time.Now().Add(-time.Hour)
+
+	content, _ := getSessionContentWithLive(child, "", []*session.Instance{parent, other, child})
+	if strings.Contains(content, "PARENT-REPLY-MARKER") || strings.Contains(content, "UNUSED") {
+		t.Fatalf("child's content leaked a peer's transcript: %q", content)
+	}
+	if child.ClaudeSessionID != childID {
+		t.Fatalf("child's id was rebound to %q", child.ClaudeSessionID)
+	}
+}
+
 // A lane that has not replied yet never shows a peer's reply from its directory.
 func TestGetSessionContentWithLive_NeverReturnsPeerTranscript(t *testing.T) {
 	tempProject := t.TempDir()
