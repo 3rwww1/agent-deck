@@ -412,7 +412,7 @@ func TestIsBareSlashCommand(t *testing.T) {
 }
 
 // writeSessionRecord drops a Claude sessions/<pid>.json under claudeDir, the
-// on-disk shape resolveClaudeSocketTargetForInstance reads.
+// on-disk shape session.ResolveClaudeSocketTarget reads.
 func writeSessionRecord(t *testing.T, claudeDir string, pid int, sessionID string) {
 	t.Helper()
 	dir := filepath.Join(claudeDir, "sessions")
@@ -426,13 +426,13 @@ func writeSessionRecord(t *testing.T, claudeDir string, pid int, sessionID strin
 	}
 }
 
-// TestResolveClaudeSocketTargetForInstance_UsesInstanceConfigDir is the
+// TestResolveClaudeSocketTarget_UsesInstanceConfigDir is the
 // #2100 correction: the resolver must read the dir the instance runs under,
 // never $HOME/.claude. The two halves discriminate: a record present ONLY in
 // the instance's dir gets past the record lookup (failing later, at the pane
 // probe, which has no tmux session in a test), while a record present ONLY
 // in $HOME/.claude is never seen at all.
-func TestResolveClaudeSocketTargetForInstance_UsesInstanceConfigDir(t *testing.T) {
+func TestResolveClaudeSocketTarget_UsesInstanceConfigDir(t *testing.T) {
 	newInst := func() *session.Instance {
 		return &session.Instance{ID: "i1", Title: "target", Tool: "claude", ClaudeSessionID: "sid-1"}
 	}
@@ -446,7 +446,7 @@ func TestResolveClaudeSocketTargetForInstance_UsesInstanceConfigDir(t *testing.T
 		t.Cleanup(session.ClearUserConfigCache)
 		writeSessionRecord(t, instDir, 4242, "sid-1")
 
-		_, err := resolveClaudeSocketTargetForInstance(newInst())
+		_, err := session.ResolveClaudeSocketTarget(newInst())
 		var unavail *send.Unavailable
 		if !errors.As(err, &unavail) {
 			t.Fatalf("err = %v, want *send.Unavailable", err)
@@ -467,7 +467,7 @@ func TestResolveClaudeSocketTargetForInstance_UsesInstanceConfigDir(t *testing.T
 		t.Cleanup(session.ClearUserConfigCache)
 		writeSessionRecord(t, filepath.Join(home, ".claude"), 4242, "sid-1")
 
-		_, err := resolveClaudeSocketTargetForInstance(newInst())
+		_, err := session.ResolveClaudeSocketTarget(newInst())
 		var unavail *send.Unavailable
 		if !errors.As(err, &unavail) {
 			t.Fatalf("err = %v, want *send.Unavailable", err)
@@ -506,7 +506,7 @@ func TestResolveClaudeSocketTargetForInstance_UsesInstanceConfigDir(t *testing.T
 
 		inst := newInst()
 		inst.Account = "work"
-		_, err := resolveClaudeSocketTargetForInstance(inst)
+		_, err := session.ResolveClaudeSocketTarget(inst)
 		var unavail *send.Unavailable
 		if !errors.As(err, &unavail) {
 			t.Fatalf("err = %v, want *send.Unavailable", err)
@@ -544,7 +544,7 @@ func TestResolveClaudeSocketTargetForInstance_UsesInstanceConfigDir(t *testing.T
 
 		inst := newInst()
 		inst.Account = "work"
-		_, err := resolveClaudeSocketTargetForInstance(inst)
+		_, err := session.ResolveClaudeSocketTarget(inst)
 		var unavail *send.Unavailable
 		if !errors.As(err, &unavail) || unavail.Reason != send.ReasonNoRecord {
 			t.Errorf("err = %v, want *send.Unavailable(%s): another dir's record must not be used", err, send.ReasonNoRecord)
@@ -552,7 +552,7 @@ func TestResolveClaudeSocketTargetForInstance_UsesInstanceConfigDir(t *testing.T
 	})
 
 	t.Run("nil instance", func(t *testing.T) {
-		_, err := resolveClaudeSocketTargetForInstance(nil)
+		_, err := session.ResolveClaudeSocketTarget(nil)
 		var unavail *send.Unavailable
 		if !errors.As(err, &unavail) || unavail.Reason != send.ReasonNoRecord {
 			t.Errorf("err = %v, want *send.Unavailable(%s)", err, send.ReasonNoRecord)

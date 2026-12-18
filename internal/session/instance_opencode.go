@@ -976,8 +976,7 @@ func runOpenCodeServiceCallContext(ctx context.Context, binary, workDir, operati
 	}
 	cmd := openCodeAPICommand(ctx, binary, args...)
 	cmd.Dir = workDir
-	cmd.WaitDelay = 500 * time.Millisecond
-	output, err := cmd.Output()
+	output, err := OutputInOwnGroup(cmd)
 	if err != nil {
 		var exitErr *exec.ExitError
 		if errors.As(err, &exitErr) && len(exitErr.Stderr) > 0 {
