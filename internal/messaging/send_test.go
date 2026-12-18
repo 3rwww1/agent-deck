@@ -327,7 +327,8 @@ func TestSend_SpoolsTheSendAndItsReceiptToTheLedger(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			defer session.SetCommsLedgerForTest(true)()
 			f := newSendFixture(t)
-			target := "agent-ledger-" + tc.name
+			// The spool outlives one run of the test binary, so each run reads its own instance.
+			target := "agent-ledger-" + tc.name + "-" + comms.NewID(time.Now())
 			f.addSession(t, target, "claude", true)
 			f.adapter = tc.adapter
 			res, err := Send(context.Background(), f.env(), SendRequest{Target: target, Text: "hello"})

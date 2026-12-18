@@ -111,7 +111,7 @@ func TestOpenCodeIntakeReady(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := strings.Fields(string(data)); strings.Join(got, " ") != "api session.get --param sessionID=ses_target" {
+			if got := strings.Fields(string(data)); strings.Join(got, " ") != "api session.get --param sessionID=ses_target --standalone" {
 				t.Fatalf("args = %q", got)
 			}
 		})
